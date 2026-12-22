@@ -8,9 +8,10 @@ compares this client's codes against them.
 
 It is built and tested against the arizona ref pinned in `.arizona-version`: an arizona
 release tag, or `main` between releases. A tag means an arizona change never breaks it
-on its own: moving to a newer arizona is a PR here that bumps the pin (Renovate opens
-one per arizona release), and CI checks it. `main` follows arizona as it lands, until
-the pin moves to the next release tag.
+on its own: moving to a newer arizona is a PR here that bumps the pin, and CI checks it.
+While the pin is a release tag, Renovate opens that PR for each arizona release. While
+it is `main`, the pin follows arizona as it lands, and is set by hand to the next
+release tag when arizona releases.
 
 Architecturally this is **React Native's *renderer* layer, fed by the server
 over a WebSocket** instead of by on-device JS: the server holds all state and
