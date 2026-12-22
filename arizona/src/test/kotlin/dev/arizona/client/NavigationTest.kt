@@ -224,6 +224,31 @@ class NavigationTest {
     }
 
     @Test
+    fun keepsTheReconnectFlagWhenTheQueryHoldsAHash() {
+        val h = connected("/native/x?q=1#sec")
+        assertEquals("1#sec", param(h.sockets[0].url, "q"))
+        assertEquals("1", param(h.sockets[0].url, "_az_reconnect"))
+        h.client.navigate("/native/b?q=1#sec")
+        h.latest().message(replace("native_b", ref = h.latest().lastNavRef()))
+        val sock = h.redial()
+        assertEquals("/native/b", path(sock.url))
+        assertEquals("1#sec", param(sock.url, "q"))
+        assertEquals("1", param(sock.url, "_az_reconnect"))
+    }
+
+    @Test
+    fun carriesAQueryWithSpacesAndNonAsciiValuesToTheReconnect() {
+        val h = connected()
+        h.client.navigate("/native/b?q=a b&n=café&p=a+b")
+        h.latest().message(replace("native_b", ref = h.latest().lastNavRef()))
+        val sock = h.redial()
+        assertEquals("a b", param(sock.url, "q"))
+        assertEquals("café", param(sock.url, "n"))
+        assertEquals("a b", param(sock.url, "p"))
+        assertEquals("1", param(sock.url, "_az_reconnect"))
+    }
+
+    @Test
     fun doesNotMoveTheReconnectWhenTheReplyNavigatesAgain() {
         val h = connected()
         h.client.navigate("/native/gated")

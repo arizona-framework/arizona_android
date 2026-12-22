@@ -62,4 +62,22 @@ class ReconnectTest {
             reconnectUrl("ws://h/ws?_az_path=", "/gated"),
         )
     }
+
+    // Each name and value is re-encoded as the JS client's URLSearchParams does
+    // (decoded with `+` as a space, then percent-encoded), so a `#` in the query
+    // cannot cut off the params after it.
+    @Test
+    fun theReconnectUrlEncodesTheQuery() {
+        val url = { target: String -> reconnectUrl("ws://h/ws?_az_path=", target) }
+        assertEquals("ws://h/ws?_az_path=%2Fp&q=1%23sec&_az_reconnect=1", url("/p?q=1#sec"))
+        assertEquals(
+            "ws://h/ws?_az_path=%2Fp&q=a%20b&n=caf%C3%A9&_az_reconnect=1",
+            url("/p?q=a b&n=café"),
+        )
+        assertEquals(
+            "ws://h/ws?_az_path=%2Fp&q=a%20b&r=%2B&t=100%25&u=%25zz&_az_reconnect=1",
+            url("/p?q=a+b&r=%2B&t=100%&u=%zz"),
+        )
+        assertEquals("ws://h/ws?_az_path=%2Fp&a=&b=&_az_reconnect=1", url("/p?a&&b="))
+    }
 }

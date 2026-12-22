@@ -936,9 +936,51 @@ internal fun resetsBackoff(code: Int, mountedAt: Long?, now: Long): Boolean =
 @VisibleForTesting
 internal fun reconnectUrl(wsBase: String, target: String): String {
     val parts = target.split("?", limit = 2)
-    val qs = parts.getOrElse(1) { "" }
-    return wsBase + java.net.URLEncoder.encode(parts[0], "UTF-8") +
-        (if (qs.isEmpty()) "" else "&$qs") + "&_az_reconnect=1"
+    val params = queryParams(parts.getOrElse(1) { "" })
+        .joinToString("") { (k, v) -> "&${encodeUriComponent(k)}=${encodeUriComponent(v)}" }
+    return wsBase + java.net.URLEncoder.encode(parts[0], "UTF-8") + params + "&_az_reconnect=1"
+}
+
+/**
+ * A query's name/value pairs, decoded the way the JS client's `URLSearchParams`
+ * reads them: `+` is a space, a `%XX` a byte, and anything else -- a `#`, a lone
+ * `%` -- itself. Empty pairs are skipped; a name with no `=` has an empty value.
+ */
+private fun queryParams(qs: String): List<Pair<String, String>> =
+    qs.split('&').filter { it.isNotEmpty() }.map {
+        val kv = it.split('=', limit = 2)
+        formDecode(kv[0]) to formDecode(kv.getOrElse(1) { "" })
+    }
+
+private fun formDecode(s: String): String {
+    val src = s.replace('+', ' ').toByteArray(Charsets.UTF_8)
+    val out = java.io.ByteArrayOutputStream(src.size)
+    var i = 0
+    while (i < src.size) {
+        val hi = if (src[i] == '%'.code.toByte() && i + 2 < src.size) hexDigit(src[i + 1]) else -1
+        val lo = if (hi >= 0) hexDigit(src[i + 2]) else -1
+        if (lo >= 0) {
+            out.write(hi * 16 + lo)
+            i += 3
+        } else {
+            out.write(src[i].toInt())
+            i++
+        }
+    }
+    return out.toString(Charsets.UTF_8.name())
+}
+
+private fun hexDigit(b: Byte): Int = Character.digit((b.toInt() and 0xff).toChar(), 16)
+
+/** `encodeURIComponent`: every UTF-8 byte but the unreserved marks is `%XX`. */
+private fun encodeUriComponent(s: String): String {
+    val sb = StringBuilder()
+    for (b in s.toByteArray(Charsets.UTF_8)) {
+        val c = b.toInt().toChar()
+        if (c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c in "-_.!~*'()") sb.append(c)
+        else sb.append('%').append("%02X".format(b.toInt() and 0xff))
+    }
+    return sb.toString()
 }
 
 /** Whether a navigate command carries the `full` opt (`[10, Path, {"full": true}]`). */
