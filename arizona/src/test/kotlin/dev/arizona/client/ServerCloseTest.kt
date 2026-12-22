@@ -87,7 +87,7 @@ class ServerCloseTest {
 
     private val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
     private val sched = RecordingScheduler()
-    private val client = AzClient("http://127.0.0.1:${server.localPort}", "/native/x").also {
+    private val client = AzClient("http://127.0.0.1:${server.localPort}", "/json/x").also {
         it.scheduler = sched
     }
 

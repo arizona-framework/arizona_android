@@ -118,7 +118,7 @@ class NavigationTest {
         fun lastNavRef(): Int = navs().last()[2].jsonPrimitive.content.toInt()
     }
 
-    private class Harness(path: String = "/native/x") {
+    private class Harness(path: String = "/json/x") {
         val sched = FakeScheduler()
         val sockets = mutableListOf<FakeSocket>()
         val client = AzClient("http://h", path).also {
@@ -142,11 +142,11 @@ class NavigationTest {
     private fun param(url: String, name: String) = url.replaceFirst("ws", "http").toHttpUrl().queryParameter(name)
 
     /** Connected, with the launch page mounted. */
-    private fun connected(path: String = "/native/x"): Harness =
+    private fun connected(path: String = "/json/x"): Harness =
         Harness(path).also {
             it.client.connect()
             it.latest().open()
-            it.latest().message(replace("native_x"))
+            it.latest().message(replace("json_x"))
         }
 
     /** Drop the socket abnormally and open the reconnect. */
@@ -176,10 +176,10 @@ class NavigationTest {
     private fun Harness.fillNavLoads() {
         repeat(10) { i ->
             val n = sockets.size
-            bounceOnce(if (i % 2 == 0) "/native/b" else "/native/a")
+            bounceOnce(if (i % 2 == 0) "/json/b" else "/json/a")
             assertEquals(n + 1, sockets.size)
             latest().open()
-            latest().message(replace("native_x"))
+            latest().message(replace("json_x"))
         }
     }
 
@@ -188,8 +188,8 @@ class NavigationTest {
     @Test
     fun tagsANavigateWithAReplyRef() {
         val h = connected()
-        h.client.navigate("/native/b?x=1")
-        assertEquals("""["navigate",{"path":"/native/b","qs":"x=1"},1]""", h.latest().sent.last())
+        h.client.navigate("/json/b?x=1")
+        assertEquals("""["navigate",{"path":"/json/b","qs":"x=1"},1]""", h.latest().sent.last())
     }
 
     // --- R4: the reconnect dials the page on screen, path and query ---
@@ -197,41 +197,41 @@ class NavigationTest {
     @Test
     fun doesNotMoveTheReconnectWhenANavigateIsSent() {
         val h = connected()
-        h.client.navigate("/native/b?x=1")
+        h.client.navigate("/json/b?x=1")
         val sock = h.redial()
-        assertEquals("/native/x", path(sock.url))
+        assertEquals("/json/x", path(sock.url))
         assertNull(param(sock.url, "x"))
     }
 
     @Test
     fun movesTheReconnectWhenTheReplyPutThePageOnScreen() {
         val h = connected()
-        h.client.navigate("/native/b?x=1")
-        h.latest().message(replace("native_b", ref = h.latest().lastNavRef()))
+        h.client.navigate("/json/b?x=1")
+        h.latest().message(replace("json_b", ref = h.latest().lastNavRef()))
         val sock = h.redial()
-        assertEquals("/native/b", path(sock.url))
+        assertEquals("/json/b", path(sock.url))
         assertEquals("1", param(sock.url, "x"))
     }
 
     @Test
     fun keepsTheLaunchQueryOnEveryReconnect() {
-        val h = connected("/native/x?tab=b")
-        assertEquals("/native/x", path(h.sockets[0].url))
+        val h = connected("/json/x?tab=b")
+        assertEquals("/json/x", path(h.sockets[0].url))
         assertEquals("b", param(h.sockets[0].url, "tab"))
         val sock = h.redial()
-        assertEquals("/native/x", path(sock.url))
+        assertEquals("/json/x", path(sock.url))
         assertEquals("b", param(sock.url, "tab"))
     }
 
     @Test
     fun keepsTheReconnectFlagWhenTheQueryHoldsAHash() {
-        val h = connected("/native/x?q=1#sec")
+        val h = connected("/json/x?q=1#sec")
         assertEquals("1#sec", param(h.sockets[0].url, "q"))
         assertEquals("1", param(h.sockets[0].url, "_az_reconnect"))
-        h.client.navigate("/native/b?q=1#sec")
-        h.latest().message(replace("native_b", ref = h.latest().lastNavRef()))
+        h.client.navigate("/json/b?q=1#sec")
+        h.latest().message(replace("json_b", ref = h.latest().lastNavRef()))
         val sock = h.redial()
-        assertEquals("/native/b", path(sock.url))
+        assertEquals("/json/b", path(sock.url))
         assertEquals("1#sec", param(sock.url, "q"))
         assertEquals("1", param(sock.url, "_az_reconnect"))
     }
@@ -239,8 +239,8 @@ class NavigationTest {
     @Test
     fun carriesAQueryWithSpacesAndNonAsciiValuesToTheReconnect() {
         val h = connected()
-        h.client.navigate("/native/b?q=a b&n=café&p=a+b")
-        h.latest().message(replace("native_b", ref = h.latest().lastNavRef()))
+        h.client.navigate("/json/b?q=a b&n=café&p=a+b")
+        h.latest().message(replace("json_b", ref = h.latest().lastNavRef()))
         val sock = h.redial()
         assertEquals("a b", param(sock.url, "q"))
         assertEquals("café", param(sock.url, "n"))
@@ -251,13 +251,13 @@ class NavigationTest {
     @Test
     fun doesNotMoveTheReconnectWhenTheReplyNavigatesAgain() {
         val h = connected()
-        h.client.navigate("/native/gated")
-        h.latest().message(reply(h.latest().lastNavRef(), """[[10,"/native/login",{"replace":true}]]"""))
+        h.client.navigate("/json/gated")
+        h.latest().message(reply(h.latest().lastNavRef(), """[[10,"/json/login",{"replace":true}]]"""))
         val sock = h.redial()
-        assertEquals("/native/x", path(sock.url))
+        assertEquals("/json/x", path(sock.url))
         // The redirect's own navigate, lost with the socket, goes out after the mount.
-        sock.message(replace("native_x"))
-        assertEquals(listOf("/native/login"), sock.navPaths())
+        sock.message(replace("json_x"))
+        assertEquals(listOf("/json/login"), sock.navPaths())
     }
 
     // --- R10: a fragment of the page on screen asks the server nothing ---
@@ -265,39 +265,39 @@ class NavigationTest {
     @Test
     fun movesTheReconnectWhenTheReplyOnlyNavigatesToAFragmentOfThePage() {
         val h = connected()
-        h.client.navigate("/native/b?x=1")
+        h.client.navigate("/json/b?x=1")
         h.latest().message(
-            replace("native_b", ref = h.latest().lastNavRef(), effects = """[[10,"#bottom",{}]]"""),
+            replace("json_b", ref = h.latest().lastNavRef(), effects = """[[10,"#bottom",{}]]"""),
         )
         // A fragment has nothing to ask the server: no frame goes out for it.
         assertEquals(1, h.latest().navs().size)
-        assertEquals("/native/b", path(h.redial().url))
+        assertEquals("/json/b", path(h.redial().url))
     }
 
     @Test
     fun sendsNoNavigateToAFragmentOfThePageOnScreen() {
-        val h = connected("/native/x?tab=b")
-        h.latest().message("""{"e":[[10,"#top",{}],[10,"/native/x?tab=b#top",{}],[10,"?tab=b#top",{}]]}""")
+        val h = connected("/json/x?tab=b")
+        h.latest().message("""{"e":[[10,"#top",{}],[10,"/json/x?tab=b#top",{}],[10,"?tab=b#top",{}]]}""")
         assertEquals(emptyList<String>(), h.latest().navPaths())
         // A different query, or a full navigate, is no fragment of it.
-        h.latest().message("""{"e":[[10,"/native/x?tab=c#top",{}]]}""")
-        assertEquals(listOf("/native/x"), h.latest().navPaths())
+        h.latest().message("""{"e":[[10,"/json/x?tab=c#top",{}]]}""")
+        assertEquals(listOf("/json/x"), h.latest().navPaths())
     }
 
     @Test
     fun tellsAFragmentOfThePageFromAnotherPage() {
-        val page = pageUrl("/native/b", "x=1")
+        val page = pageUrl("/json/b", "x=1")
         assertTrue(fragmentOf("#a", page))
-        assertTrue(fragmentOf("/native/b?x=1#a", page))
+        assertTrue(fragmentOf("/json/b?x=1#a", page))
         assertTrue(fragmentOf("#", page))
-        assertFalse(fragmentOf("/native/b?x=2#a", page))
-        assertFalse(fragmentOf("/native/b#a", page))
-        assertFalse(fragmentOf("/native/b?x=1", page))
-        assertFalse(fragmentOf("/native/c#a", page))
+        assertFalse(fragmentOf("/json/b?x=2#a", page))
+        assertFalse(fragmentOf("/json/b#a", page))
+        assertFalse(fragmentOf("/json/b?x=1", page))
+        assertFalse(fragmentOf("/json/c#a", page))
         // An empty query is not an absent one.
-        assertTrue(fragmentOf("/native/c#a", pageUrl("/native/c", "")))
-        assertFalse(fragmentOf("/native/c?#a", pageUrl("/native/c", "")))
-        assertTrue(fragmentOf("/native/c?#a", pageUrl("/native/c", "").plus("?")))
+        assertTrue(fragmentOf("/json/c#a", pageUrl("/json/c", "")))
+        assertFalse(fragmentOf("/json/c?#a", pageUrl("/json/c", "")))
+        assertTrue(fragmentOf("/json/c?#a", pageUrl("/json/c", "").plus("?")))
         // A query-only reference keeps the page's path (RFC 3986, as the JS URL).
         assertTrue(fragmentOf("?q=1#x", pageUrl("/a", "q=1")))
         assertFalse(fragmentOf("?q=2#x", pageUrl("/a", "q=1")))
@@ -313,38 +313,38 @@ class NavigationTest {
     @Test
     fun sendsANavigateWhoseReplyACloseLostAgainAfterTheReconnectMounts() {
         val h = connected()
-        h.client.navigate("/native/b")
+        h.client.navigate("/json/b")
         val sock = h.redial()
         assertEquals(emptyList<String>(), sock.navPaths())
-        sock.message(replace("native_x"))
-        assertEquals(listOf("/native/b"), sock.navPaths())
+        sock.message(replace("json_x"))
+        assertEquals(listOf("/json/b"), sock.navPaths())
     }
 
     @Test
     fun holdsANavigateIssuedWhileDownTheLastOneWinningForTheReconnect() {
         val h = connected()
         h.latest().fail()
-        h.client.navigate("/native/a")
-        h.client.navigate("/native/b")
+        h.client.navigate("/json/a")
+        h.client.navigate("/json/b")
         h.sched.advance(15_000)
         val sock = h.latest()
         sock.open()
-        assertEquals("/native/x", path(sock.url))
-        sock.message(replace("native_x"))
-        assertEquals(listOf("/native/b"), sock.navPaths())
-        assertEquals("""["navigate",{"path":"/native/b","qs":""},1]""", sock.sent.last())
+        assertEquals("/json/x", path(sock.url))
+        sock.message(replace("json_x"))
+        assertEquals(listOf("/json/b"), sock.navPaths())
+        assertEquals("""["navigate",{"path":"/json/b","qs":""},1]""", sock.sent.last())
     }
 
     @Test
     fun dropsAPendingNavigateNamingThePageOnScreen() {
         val h = connected()
         h.latest().fail()
-        h.client.navigate("/native/x")
+        h.client.navigate("/json/x")
         // Nothing goes out on the dead socket.
         assertEquals(emptyList<String>(), h.sockets[0].navPaths())
         h.sched.advance(15_000)
         h.latest().open()
-        h.latest().message(replace("native_x"))
+        h.latest().message(replace("json_x"))
         assertEquals(emptyList<String>(), h.latest().navs())
     }
 
@@ -352,16 +352,16 @@ class NavigationTest {
     fun dropsAPendingNavigateWhenOneToThePageOnScreenFollowsIt() {
         val h = connected()
         h.latest().fail()
-        h.client.navigate("/native/b")
-        h.client.navigate("/native/x")
+        h.client.navigate("/json/b")
+        h.client.navigate("/json/x")
         assertEquals(emptyList<String>(), h.sockets[0].navPaths())
         h.failNextAttempt()
-        assertEquals("/native/x", path(h.latest().url))
+        assertEquals("/json/x", path(h.latest().url))
         // No fresh connect: nothing was pending.
         assertEquals(2, h.sockets.size)
         h.sched.advance(15_000)
         h.latest().open()
-        h.latest().message(replace("native_x"))
+        h.latest().message(replace("json_x"))
         assertEquals(emptyList<String>(), h.latest().navs())
     }
 
@@ -369,22 +369,22 @@ class NavigationTest {
     fun sendsAgainANavigateACrashLostOnceThePageOnScreenIsBack() {
         for (code in listOf(4500, 4501)) {
             val h = connected()
-            h.client.navigate("/native/b")
+            h.client.navigate("/json/b")
             val sock = h.redial(code)
-            assertEquals("/native/x", path(sock.url))
-            sock.message(replace("native_x"))
-            assertEquals(listOf("/native/b"), sock.navPaths())
+            assertEquals("/json/x", path(sock.url))
+            sock.message(replace("json_x"))
+            assertEquals(listOf("/json/b"), sock.navPaths())
         }
     }
 
     @Test
     fun sendsNotAgainANavigateToThePageOnScreenACloseLost() {
         val h = connected()
-        h.client.navigate("/native/x")
-        assertEquals(listOf("/native/x"), h.latest().navPaths())
+        h.client.navigate("/json/x")
+        assertEquals(listOf("/json/x"), h.latest().navPaths())
         // The reply is lost; the reconnect mounts that very page.
         val sock = h.redial()
-        sock.message(replace("native_x"))
+        sock.message(replace("json_x"))
         assertEquals(emptyList<String>(), sock.navs())
     }
 
@@ -393,10 +393,10 @@ class NavigationTest {
     @Test
     fun connectsFreshToAPendingNavigateAfterADeliberateEnd() {
         val h = connected()
-        h.client.navigate("/native/b?x=1")
+        h.client.navigate("/json/b?x=1")
         h.latest().close(1000)
         assertEquals(2, h.sockets.size)
-        assertEquals("/native/b", path(h.latest().url))
+        assertEquals("/json/b", path(h.latest().url))
         assertEquals("1", param(h.latest().url, "x"))
     }
 
@@ -406,9 +406,9 @@ class NavigationTest {
         h.latest().close(1000)
         h.sched.advance(60_000)
         assertEquals(1, h.sockets.size)
-        h.client.navigate("/native/b")
+        h.client.navigate("/json/b")
         assertEquals(2, h.sockets.size)
-        assertEquals("/native/b", path(h.latest().url))
+        assertEquals("/json/b", path(h.latest().url))
     }
 
     @Test
@@ -417,13 +417,13 @@ class NavigationTest {
             val h = Harness()
             h.client.connect()
             if (failed) h.latest().fail()
-            h.client.navigate("/native/b")
+            h.client.navigate("/json/b")
             assertEquals(2, h.sockets.size)
-            assertEquals("/native/b", path(h.latest().url))
+            assertEquals("/json/b", path(h.latest().url))
             h.latest().open()
-            h.latest().message(replace("native_b"))
+            h.latest().message(replace("json_b"))
             assertEquals(emptyList<String>(), h.latest().navs())
-            assertEquals("native_b", h.client.root.value!!.viewId)
+            assertEquals("json_b", h.client.root.value!!.viewId)
         }
     }
 
@@ -431,16 +431,16 @@ class NavigationTest {
     fun connectsFreshToANavigateIssuedWhileDownOnceALaterAttemptFails() {
         val h = connected()
         h.latest().fail()
-        h.client.navigate("/native/b")
+        h.client.navigate("/json/b")
         // Nothing goes out on the dead socket.
         assertEquals(emptyList<String>(), h.sockets[0].navPaths())
         h.failNextAttempt()
         // The attempt that failed still dialed the page on screen ...
-        assertEquals("/native/x", path(h.sockets[1].url))
+        assertEquals("/json/x", path(h.sockets[1].url))
         // ... and, no socket being about to carry it, a fresh connect to the
         // pending page follows at once, as the browser loads it.
         assertEquals(3, h.sockets.size)
-        assertEquals("/native/b", path(h.latest().url))
+        assertEquals("/json/b", path(h.latest().url))
     }
 
     @Test
@@ -448,41 +448,41 @@ class NavigationTest {
         val h = connected()
         h.latest().fail()
         h.sched.advance(15_000) // an attempt starts
-        h.client.navigate("/native/b") // pended while it is in flight
+        h.client.navigate("/json/b") // pended while it is in flight
         h.latest().fail() // it fails
         h.sched.advance(15_000)
-        assertEquals("/native/x", path(h.latest().url))
+        assertEquals("/json/x", path(h.latest().url))
         h.latest().fail() // one started after the pend fails
-        assertEquals("/native/b", path(h.latest().url))
+        assertEquals("/json/b", path(h.latest().url))
     }
 
     @Test
     fun connectsFreshToANavigateACloseLostOnlyOnceAnAttemptAtTheCapFails() {
         val h = connected()
-        h.client.navigate("/native/b")
+        h.client.navigate("/json/b")
         h.latest().fail() // the reply is lost
         repeat(3) {
             h.failNextAttempt() // 1 s, 2 s, 5 s
-            assertEquals("/native/x", path(h.latest().url))
+            assertEquals("/json/x", path(h.latest().url))
         }
         h.failNextAttempt() // at the 10 s cap
-        assertEquals("/native/b", path(h.latest().url))
+        assertEquals("/json/b", path(h.latest().url))
     }
 
     @Test
     fun anAttemptThatOpensAndClosesBeforeItsMountConnectsNowhereFresh() {
         val h = connected()
         h.latest().fail()
-        h.client.navigate("/native/b")
+        h.client.navigate("/json/b")
         h.sched.advance(15_000)
         h.latest().open()
         h.latest().fail()
         h.sched.advance(15_000)
-        assertEquals("/native/x", path(h.latest().url))
+        assertEquals("/json/x", path(h.latest().url))
         // Still pending: it goes out once a reconnect mounts.
         h.latest().open()
-        h.latest().message(replace("native_x"))
-        assertEquals(listOf("/native/b"), h.latest().navPaths())
+        h.latest().message(replace("json_x"))
+        assertEquals(listOf("/json/b"), h.latest().navPaths())
     }
 
     @Test
@@ -490,7 +490,7 @@ class NavigationTest {
         val h = connected()
         h.client.close()
         h.latest().close(1000)
-        h.client.navigate("/native/b")
+        h.client.navigate("/json/b")
         h.sched.advance(60_000)
         assertEquals(1, h.sockets.size)
         assertEquals(emptyList<String>(), h.latest().navPaths())
@@ -527,7 +527,7 @@ class NavigationTest {
         h.failNextAttempt() // 2 s
         h.sched.advance(15_000) // 5 s
         h.latest().open()
-        h.latest().message(replace("native_x"))
+        h.latest().message(replace("json_x"))
         return h
     }
 
@@ -570,7 +570,7 @@ class NavigationTest {
         h.client.connect()
         h.client.close()
         h.latest().open()
-        h.latest().message(replace("native_x"))
+        h.latest().message(replace("json_x"))
         h.sched.advance(60_000)
         // No announcement, no heartbeat, no view.
         assertEquals(emptyList<String>(), h.latest().sent)
@@ -582,47 +582,47 @@ class NavigationTest {
     @Test
     fun runsNoNavigationAReplyToAnOlderNavigateCarries() {
         val h = connected()
-        h.client.navigate("/native/b")
-        h.client.navigate("/native/c")
+        h.client.navigate("/json/b")
+        h.client.navigate("/json/c")
         val sock = h.latest()
         val b = sock.navs()[0][2].jsonPrimitive.content.toInt()
-        sock.message(reply(b, fullNav("/native/b")))
-        sock.message(reply(b + 1, """[[10,"/native/login",{}]]"""))
+        sock.message(reply(b, fullNav("/json/b")))
+        sock.message(reply(b + 1, """[[10,"/json/login",{}]]"""))
         // The stale full navigate did not replace the socket; the newer reply's
         // redirect went out on it.
         assertEquals(1, h.sockets.size)
-        assertEquals(listOf("/native/b", "/native/c", "/native/login"), sock.navPaths())
+        assertEquals(listOf("/json/b", "/json/c", "/json/login"), sock.navPaths())
     }
 
     @Test
     fun connectsFreshToThePageOfANavigateTheServerAnsweredWithAFullNavigate() {
         val h = connected()
-        h.client.navigate("/native/b")
+        h.client.navigate("/json/b")
         val sock = h.latest()
-        sock.message(reply(sock.lastNavRef(), fullNav("/native/b")))
+        sock.message(reply(sock.lastNavRef(), fullNav("/json/b")))
         assertEquals(2, h.sockets.size)
         assertEquals(1000, sock.closedWith)
-        assertEquals("/native/b", path(h.latest().url))
+        assertEquals("/json/b", path(h.latest().url))
         // The old socket's close is detached: nothing is sent again.
         sock.close(4500)
         h.latest().open()
-        h.latest().message(replace("native_b"))
+        h.latest().message(replace("json_b"))
         assertEquals(emptyList<String>(), h.latest().navs())
     }
 
     @Test
     fun movesTheReconnectWhenTheReplyCarriesANavigationItSkips() {
         for (effect in listOf(
-            """[20,{},[10,"/native/c",{}]]""",
-            """[20,{},[[10,"/native/c",{}]]]""",
-            """[24,"/native/c",{}]""",
+            """[20,{},[10,"/json/c",{}]]""",
+            """[20,{},[[10,"/json/c",{}]]]""",
+            """[24,"/json/c",{}]""",
         )) {
             val h = connected()
-            h.client.navigate("/native/b")
-            h.latest().message(replace("native_b", ref = h.latest().lastNavRef(), effects = "[$effect]"))
-            assertEquals("native_b", h.client.root.value!!.viewId)
-            assertEquals(listOf("/native/b"), h.latest().navPaths())
-            assertEquals("/native/b", path(h.redial().url))
+            h.client.navigate("/json/b")
+            h.latest().message(replace("json_b", ref = h.latest().lastNavRef(), effects = "[$effect]"))
+            assertEquals("json_b", h.client.root.value!!.viewId)
+            assertEquals(listOf("/json/b"), h.latest().navPaths())
+            assertEquals("/json/b", path(h.redial().url))
         }
     }
 
@@ -633,16 +633,16 @@ class NavigationTest {
         val h = connected()
         h.fillNavLoads()
         val n = h.sockets.size
-        h.bounceOnce("/native/a")
+        h.bounceOnce("/json/a")
         assertEquals(n, h.sockets.size)
         h.sched.advance(29_999)
         assertEquals(n, h.sockets.size)
         h.sched.advance(1)
         assertEquals(n + 1, h.sockets.size)
         h.latest().open()
-        h.latest().message(replace("native_x"))
+        h.latest().message(replace("json_x"))
         // Still slow: the next comes right after.
-        h.bounceOnce("/native/b")
+        h.bounceOnce("/json/b")
         assertEquals(n + 1, h.sockets.size)
     }
 
@@ -652,14 +652,14 @@ class NavigationTest {
         h.fillNavLoads()
         h.sched.advance(280_000)
         val n = h.sockets.size
-        h.bounceOnce("/native/a") // past the bound: slow
+        h.bounceOnce("/json/a") // past the bound: slow
         h.sched.advance(30_000)
         assertEquals(n + 1, h.sockets.size)
         h.latest().open()
-        h.latest().message(replace("native_x"))
+        h.latest().message(replace("json_x"))
         // The ten have aged out of the window, but the last one was slow and is
         // recent: the next still waits.
-        h.bounceOnce("/native/b")
+        h.bounceOnce("/json/b")
         assertEquals(n + 1, h.sockets.size)
         h.sched.advance(30_000)
         assertEquals(n + 2, h.sockets.size)
@@ -671,12 +671,12 @@ class NavigationTest {
         repeat(20) {
             val n = h.sockets.size
             h.client.noteUserInput() // a person's touch
-            h.client.navigate("/native/b")
+            h.client.navigate("/json/b")
             val sock = h.latest()
-            sock.message(reply(sock.lastNavRef(), fullNav("/native/b")))
+            sock.message(reply(sock.lastNavRef(), fullNav("/json/b")))
             assertEquals(n + 1, h.sockets.size)
             h.latest().open()
-            h.latest().message(replace("native_x"))
+            h.latest().message(replace("json_x"))
         }
     }
 
@@ -685,12 +685,12 @@ class NavigationTest {
         val h = connected()
         h.fillNavLoads()
         val button = Node("Button", "B-0").apply {
-            props["on_tap"] = Json.parseToJsonElement("""[10,"/native/b",{}]""")
+            props["on_tap"] = Json.parseToJsonElement("""[10,"/json/b",{}]""")
         }
         h.client.tap(button)
         val sock = h.latest()
         val n = h.sockets.size
-        sock.message(reply(sock.lastNavRef(), fullNav("/native/b")))
+        sock.message(reply(sock.lastNavRef(), fullNav("/json/b")))
         assertEquals(n + 1, h.sockets.size)
     }
 
@@ -699,9 +699,9 @@ class NavigationTest {
         val h = connected()
         h.fillNavLoads()
         val n = h.sockets.size
-        h.client.navigate("/native/b") // the app's own, not a person's
+        h.client.navigate("/json/b") // the app's own, not a person's
         val sock = h.latest()
-        sock.message(reply(sock.lastNavRef(), fullNav("/native/b")))
+        sock.message(reply(sock.lastNavRef(), fullNav("/json/b")))
         assertEquals(n, h.sockets.size)
     }
 
@@ -710,9 +710,9 @@ class NavigationTest {
         val h = connected()
         h.fillNavLoads()
         h.client.noteUserInput()
-        h.latest().message(replace("native_x")) // a new view, no input since
+        h.latest().message(replace("json_x")) // a new view, no input since
         val n = h.sockets.size
-        h.bounceOnce("/native/b")
+        h.bounceOnce("/json/b")
         assertEquals(n, h.sockets.size)
     }
 
@@ -721,15 +721,15 @@ class NavigationTest {
         val h = connected()
         h.fillNavLoads()
         val n = h.sockets.size
-        h.bounceOnce("/native/b")
+        h.bounceOnce("/json/b")
         assertEquals(n, h.sockets.size)
         h.client.noteUserInput()
-        h.client.navigate("/native/c")
+        h.client.navigate("/json/c")
         // At once, straight to their page: not the loop's.
         assertEquals(n + 1, h.sockets.size)
-        assertEquals("/native/c", path(h.latest().url))
+        assertEquals("/json/c", path(h.latest().url))
         h.latest().open()
-        h.latest().message(replace("native_c"))
+        h.latest().message(replace("json_c"))
         assertEquals(emptyList<String>(), h.latest().navs())
         // The delayed one is gone.
         h.sched.advance(29_000)
@@ -741,12 +741,12 @@ class NavigationTest {
         val h = connected()
         h.fillNavLoads()
         val n = h.sockets.size
-        h.bounceOnce("/native/b")
-        h.client.navigate("/native/c") // the app's own, no person
+        h.bounceOnce("/json/b")
+        h.client.navigate("/json/c") // the app's own, no person
         assertEquals(n, h.sockets.size)
         h.sched.advance(30_000)
         assertEquals(n + 1, h.sockets.size)
-        assertEquals("/native/b", path(h.latest().url))
+        assertEquals("/json/b", path(h.latest().url))
     }
 
     @Test
@@ -754,7 +754,7 @@ class NavigationTest {
         val h = connected()
         h.fillNavLoads()
         val n = h.sockets.size
-        h.bounceOnce("/native/b")
+        h.bounceOnce("/json/b")
         h.client.close()
         h.sched.advance(60_000)
         assertEquals(n, h.sockets.size)
