@@ -6,9 +6,11 @@ arizona's `assets/js/`. The wire protocol it speaks is defined by arizona's
 `include/arizona_wire.hrl` and `include/arizona_effect.hrl`; `make check-wire`
 compares this client's codes against them.
 
-It is built and tested against the arizona release pinned in `.arizona-version`, so an
-arizona change never breaks it on its own: moving to a newer arizona is a PR here that
-bumps the pin (Renovate opens one per arizona release), and CI checks it.
+It is built and tested against the arizona ref pinned in `.arizona-version`: an arizona
+release tag, or `main` between releases. A tag means an arizona change never breaks it
+on its own: moving to a newer arizona is a PR here that bumps the pin (Renovate opens
+one per arizona release), and CI checks it. `main` follows arizona as it lands, until
+the pin moves to the next release tag.
 
 Architecturally this is **React Native's *renderer* layer, fed by the server
 over a WebSocket** instead of by on-device JS: the server holds all state and

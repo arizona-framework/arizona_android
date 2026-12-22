@@ -1,7 +1,8 @@
-# The arizona this client is built and tested against: the release tag pinned in
-# .arizona-version, cloned into _arizona by `make arizona`. Point ARIZONA_DIR at
-# another checkout (e.g. ../arizona) to try a client change against unreleased
-# arizona code; CI always uses the pin.
+# The arizona this client is built and tested against: the ref pinned in
+# .arizona-version (an arizona release tag, or `main` between releases), cloned
+# into _arizona by `make arizona`. Point ARIZONA_DIR at another checkout (e.g.
+# ../arizona) to try a client change against other arizona code; CI always uses
+# the pin.
 ARIZONA_VERSION := $(shell cat .arizona-version)
 ARIZONA_DIR ?= _arizona
 
@@ -20,7 +21,7 @@ test:
 check-wire:
 	scripts/check_wire.escript $(ARIZONA_DIR)
 
-# Clone the pinned arizona release and install its JS deps (the e2e server
+# Clone the pinned arizona ref and install its JS deps (the e2e server
 # builds the Vite bundle).
 arizona:
 	git clone --quiet --depth 1 --branch $(ARIZONA_VERSION) https://github.com/arizona-framework/arizona.git _arizona

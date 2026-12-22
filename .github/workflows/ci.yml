@@ -4,9 +4,11 @@
 # codes against that checkout's headers, and runs the Compose UI tests on an
 # emulator that drives the server's /native examples over a real WebSocket.
 #
-# The arizona it runs against is pinned in `.arizona-version` (a release tag),
-# so an arizona change never breaks this repo's CI on its own: moving to a newer
-# arizona is a PR here that bumps the pin, and this CI is what checks it.
+# The arizona it runs against is pinned in `.arizona-version`: an arizona
+# release tag, or `main` between releases. A tag means an arizona change never
+# breaks this repo's CI on its own: moving to a newer arizona is a PR here that
+# bumps the pin, and this CI is what checks it. `main` follows arizona as it
+# lands, until the pin moves to the next release tag.
 name: CI
 
 "on":
