@@ -377,6 +377,17 @@ class NavigationTest {
         }
     }
 
+    @Test
+    fun sendsNotAgainANavigateToThePageOnScreenACloseLost() {
+        val h = connected()
+        h.client.navigate("/native/x")
+        assertEquals(listOf("/native/x"), h.latest().navPaths())
+        // The reply is lost; the reconnect mounts that very page.
+        val sock = h.redial()
+        sock.message(replace("native_x"))
+        assertEquals(emptyList<String>(), sock.navs())
+    }
+
     // --- R7: when no socket is coming, a pending navigate connects fresh ---
 
     @Test
@@ -620,6 +631,25 @@ class NavigationTest {
         // Still slow: the next comes right after.
         h.bounceOnce("/native/b")
         assertEquals(n + 1, h.sockets.size)
+    }
+
+    @Test
+    fun theSlowStateOutlastsTheWindowUntilAQuietSpellPasses() {
+        val h = connected()
+        h.fillNavLoads()
+        h.sched.advance(280_000)
+        val n = h.sockets.size
+        h.bounceOnce("/native/a") // past the bound: slow
+        h.sched.advance(30_000)
+        assertEquals(n + 1, h.sockets.size)
+        h.latest().open()
+        h.latest().message(replace("native_x"))
+        // The ten have aged out of the window, but the last one was slow and is
+        // recent: the next still waits.
+        h.bounceOnce("/native/b")
+        assertEquals(n + 1, h.sockets.size)
+        h.sched.advance(30_000)
+        assertEquals(n + 2, h.sockets.size)
     }
 
     @Test
