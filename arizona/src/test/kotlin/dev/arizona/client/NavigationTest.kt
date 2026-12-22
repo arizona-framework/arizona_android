@@ -759,4 +759,22 @@ class NavigationTest {
         h.sched.advance(60_000)
         assertEquals(n, h.sockets.size)
     }
+
+    // A close ends that session, not the client: connecting again opens one
+    // whose open and frames count, while the closed socket's still do not.
+    @Test
+    fun connectAfterCloseStartsANewSession() {
+        val h = connected()
+        val old = h.latest()
+        h.client.close()
+        h.client.connect()
+        assertEquals(2, h.sockets.size)
+        val sock = h.latest()
+        sock.open()
+        assertEquals(1, sock.sent.count { it.startsWith("[\"cached_fps\"") })
+        sock.message(replace("json_b"))
+        assertEquals("json_b", h.client.root.value!!.viewId)
+        old.message(replace("json_old"))
+        assertEquals("json_b", h.client.root.value!!.viewId)
+    }
 }

@@ -247,7 +247,12 @@ class AzClient(baseUrl: String, path: String) {
         heartbeatTimer = scheduler.postDelayed(HEARTBEAT_MS, ::heartbeatTick)
     }
 
-    fun connect() = open()
+    // A connect after [close] starts a new session: the closed socket's own
+    // callbacks are still dropped, as they no longer belong to the current one.
+    fun connect() {
+        closing = false
+        open()
+    }
 
     // Open (or reopen) the socket -- the initial connect and each reconnect, which
     // re-mounts via _az_reconnect=1 and re-applies the OP_REPLACE the server sends.
