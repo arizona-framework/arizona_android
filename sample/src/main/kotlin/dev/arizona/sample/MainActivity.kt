@@ -47,7 +47,12 @@ class MainActivity : ComponentActivity() {
                     // targetSdk 35 forces edge-to-edge; inset below the status bar.
                     Box(Modifier.safeDrawingPadding()) {
                         Column {
-                            Button(onClick = { client.navigate("/native/menu") }) { Text("☰ Menu") }
+                            // A person's touch: noted, so the fresh connection a
+                            // full navigate answering it opens is never delayed.
+                            Button(onClick = {
+                                client.noteUserInput()
+                                client.navigate("/native/menu")
+                            }) { Text("☰ Menu") }
                             when {
                                 client.status.value == ConnStatus.DISCONNECTED ->
                                     Text("⚠ No server connection — is it running on :4040?")
