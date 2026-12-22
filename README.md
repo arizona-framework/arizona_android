@@ -1,14 +1,17 @@
 # Arizona Android client
 
 The **Android client** for [Arizona](https://github.com/arizona-framework/arizona)'s
-`?native` (JSON) render target — the native counterpart of the browser client in
+`?json` render target — the native counterpart of the browser client in
 arizona's `assets/js/`. The wire protocol it speaks is defined by arizona's
 `include/arizona_wire.hrl` and `include/arizona_effect.hrl`; `make check-wire`
 compares this client's codes against them.
 
-It is built and tested against the arizona release pinned in `.arizona-version`, so an
-arizona change never breaks it on its own: moving to a newer arizona is a PR here that
-bumps the pin (Renovate opens one per arizona release), and CI checks it.
+It is built and tested against the arizona ref pinned in `.arizona-version`: an arizona
+release tag, or `main` between releases. A tag means an arizona change never breaks it
+on its own: moving to a newer arizona is a PR here that bumps the pin, and CI checks it.
+While the pin is a release tag, Renovate opens that PR for each arizona release. While
+it is `main`, the pin follows arizona as it lands, and is set by hand to the next
+release tag when arizona releases.
 
 Architecturally this is **React Native's *renderer* layer, fed by the server
 over a WebSocket** instead of by on-device JS: the server holds all state and
@@ -17,7 +20,7 @@ logic and ships a cached-statics + diff stream; this thin client reconstructs a
 device, and nothing is compiled to native ahead of time — the UI is real Compose
 widgets built at runtime from the server's JSON.
 
-It mirrors the proven JS reference client (`e2e/utils/native_client.js` in the
+It mirrors the proven JS reference client (`e2e/utils/json_client.js` in the
 Arizona repo): connect → cache statics by fingerprint → interleave statics+dynamics
 (JSON-encoding each value) → flatten `#slot` fragments → apply ops against an
 `az → node` registry → send events.
@@ -31,7 +34,7 @@ Arizona repo): connect → cache statics by fingerprint → interleave statics+d
   - `Renderer.kt` — `WidgetRegistry` + `RenderContext` + `ArizonaView` (vocabulary-agnostic
     Compose dispatch).
 - **`:sample`** — a demo app: registers a `Column`/`Row`/`Text`/`Button` vocabulary and
-  renders the server's `/native/counter` view.
+  renders the server's `/json/counter` view.
 
 ## Status & caveats
 
