@@ -564,6 +564,19 @@ class NavigationTest {
         assertEquals(2, h.sockets.size)
     }
 
+    @Test
+    fun ignoresAnOpenAndFramesAlreadyQueuedWhenTheClientWasClosed() {
+        val h = Harness()
+        h.client.connect()
+        h.client.close()
+        h.latest().open()
+        h.latest().message(replace("native_x"))
+        h.sched.advance(60_000)
+        // No announcement, no heartbeat, no view.
+        assertEquals(emptyList<String>(), h.latest().sent)
+        assertNull(h.client.root.value)
+    }
+
     // --- R8: newer wins; only a bare navigate is a navigation ---
 
     @Test

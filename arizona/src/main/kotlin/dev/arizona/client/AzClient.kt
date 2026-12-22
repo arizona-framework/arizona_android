@@ -267,15 +267,17 @@ class AzClient(baseUrl: String, path: String) {
 
                 // Every callback runs on main, where it is dropped unless it
                 // belongs to the current socket: a socket `reload` retired still
-                // reports its frames and its close.
+                // reports its frames and its close. An open or frame already
+                // queued when [close] ran is dropped too: it would restart the
+                // heartbeat on a client that is done.
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     // On main so the fingerprint cache is only ever read/written
                     // from one thread (the op applier owns it).
-                    scheduler.post { if (webSocket === ws) handleOpen(webSocket::send) }
+                    scheduler.post { if (webSocket === ws && !closing) handleOpen(webSocket::send) }
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    scheduler.post { if (webSocket === ws) handleText(text) }
+                    scheduler.post { if (webSocket === ws && !closing) handleText(text) }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
