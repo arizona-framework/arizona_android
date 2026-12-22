@@ -54,12 +54,12 @@ class ReconnectTest {
     @Test
     fun theReconnectUrlCarriesPathAndQuery() {
         assertEquals(
-            "ws://h/ws?_az_path=%2Fgated&tab=b&x=1&_az_reconnect=1",
-            reconnectUrl("ws://h/ws?_az_path=", "/gated?tab=b&x=1"),
+            "ws://h/ws?_az_reconnect=1&_az_path=%2Fgated&tab=b&x=1",
+            reconnectUrl("ws://h/ws", "/gated?tab=b&x=1"),
         )
         assertEquals(
-            "ws://h/ws?_az_path=%2Fgated&_az_reconnect=1",
-            reconnectUrl("ws://h/ws?_az_path=", "/gated"),
+            "ws://h/ws?_az_reconnect=1&_az_path=%2Fgated",
+            reconnectUrl("ws://h/ws", "/gated"),
         )
     }
 
@@ -68,16 +68,27 @@ class ReconnectTest {
     // cannot cut off the params after it.
     @Test
     fun theReconnectUrlEncodesTheQuery() {
-        val url = { target: String -> reconnectUrl("ws://h/ws?_az_path=", target) }
-        assertEquals("ws://h/ws?_az_path=%2Fp&q=1%23sec&_az_reconnect=1", url("/p?q=1#sec"))
+        val url = { target: String -> reconnectUrl("ws://h/ws", target) }
+        assertEquals("ws://h/ws?_az_reconnect=1&_az_path=%2Fp&q=1%23sec", url("/p?q=1#sec"))
         assertEquals(
-            "ws://h/ws?_az_path=%2Fp&q=a%20b&n=caf%C3%A9&_az_reconnect=1",
+            "ws://h/ws?_az_reconnect=1&_az_path=%2Fp&q=a%20b&n=caf%C3%A9",
             url("/p?q=a b&n=café"),
         )
         assertEquals(
-            "ws://h/ws?_az_path=%2Fp&q=a%20b&r=%2B&t=100%25&u=%25zz&_az_reconnect=1",
+            "ws://h/ws?_az_reconnect=1&_az_path=%2Fp&q=a%20b&r=%2B&t=100%25&u=%25zz",
             url("/p?q=a+b&r=%2B&t=100%&u=%zz"),
         )
-        assertEquals("ws://h/ws?_az_path=%2Fp&a=&b=&_az_reconnect=1", url("/p?a&&b="))
+        assertEquals("ws://h/ws?_az_reconnect=1&_az_path=%2Fp&a=&b=", url("/p?a&&b="))
+    }
+
+    // The framework keys lead, so a page query naming one cannot override them
+    // (the server reads a key's first value); the page's own pairs ride as
+    // written after them, as the JS reference client dials.
+    @Test
+    fun theReconnectUrlPutsTheFrameworkKeysFirst() {
+        assertEquals(
+            "ws://h/ws?_az_reconnect=1&_az_path=%2Fp&_az_reconnect=0&_az_path=%2Fother&x=1",
+            reconnectUrl("ws://h/ws", "/p?_az_reconnect=0&_az_path=/other&x=1"),
+        )
     }
 }

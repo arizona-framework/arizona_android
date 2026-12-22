@@ -128,7 +128,7 @@ private class NavLoad(val t: Long, val slow: Boolean)
  * driving recomposition. Mirrors e2e/utils/json_client.js.
  */
 class AzClient(baseUrl: String, path: String) {
-    private val wsBase = baseUrl.replaceFirst("http", "ws") + "/ws?_az_path="
+    private val wsBase = baseUrl.replaceFirst("http", "ws") + "/ws"
 
     // The page on screen, the path and query as a navigate asked for them (as
     // written, the way the web client keeps `_shownPath`/`_shownQs`).
@@ -940,13 +940,15 @@ internal fun resetsBackoff(code: Int, mountedAt: Long?, now: Long): Boolean =
 /**
  * The socket URL for `target` (a path, optionally with a query), the way the
  * browser connect carries it: the route in `_az_path`, the query as plain params.
+ * The framework keys come first: the server reads a key's first value, so a page
+ * query carrying `_az_reconnect` or `_az_path` cannot override them.
  */
 @VisibleForTesting
 internal fun reconnectUrl(wsBase: String, target: String): String {
     val parts = target.split("?", limit = 2)
     val params = queryParams(parts.getOrElse(1) { "" })
         .joinToString("") { (k, v) -> "&${encodeUriComponent(k)}=${encodeUriComponent(v)}" }
-    return wsBase + java.net.URLEncoder.encode(parts[0], "UTF-8") + params + "&_az_reconnect=1"
+    return wsBase + "?_az_reconnect=1&_az_path=" + java.net.URLEncoder.encode(parts[0], "UTF-8") + params
 }
 
 /**
