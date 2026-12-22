@@ -21,6 +21,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -1013,7 +1014,8 @@ internal fun navigates(effects: JsonArray?, page: String): Boolean =
 /**
  * Does [url], resolved against [page], name a fragment of it (the same path and
  * query, an empty one included)? A native client has no `<base>`: the page is the
- * base its URLs resolve against.
+ * base its URLs resolve against, by RFC 3986 as the JS client's `URL` does (a
+ * query-only reference keeps the page's path).
  */
 @VisibleForTesting
 internal fun fragmentOf(url: JsonElement?, page: String): Boolean {
@@ -1022,16 +1024,11 @@ internal fun fragmentOf(url: JsonElement?, page: String): Boolean {
 }
 
 @VisibleForTesting
-internal fun fragmentOf(url: String, page: String): Boolean =
-    try {
-        val p = java.net.URI(page)
-        val u = p.resolve(java.net.URI(url))
-        u.rawFragment != null && u.rawPath == p.rawPath && u.rawQuery == p.rawQuery
-    } catch (e: java.net.URISyntaxException) {
-        false
-    } catch (e: IllegalArgumentException) {
-        false
-    }
+internal fun fragmentOf(url: String, page: String): Boolean {
+    val p = page.toHttpUrlOrNull() ?: return false
+    val u = p.resolve(url) ?: return false
+    return u.fragment != null && u.encodedPath == p.encodedPath && u.encodedQuery == p.encodedQuery
+}
 
 /** A page as a URL fragments resolve against. */
 @VisibleForTesting

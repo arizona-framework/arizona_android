@@ -277,7 +277,7 @@ class NavigationTest {
     @Test
     fun sendsNoNavigateToAFragmentOfThePageOnScreen() {
         val h = connected("/native/x?tab=b")
-        h.latest().message("""{"e":[[10,"#top",{}],[10,"/native/x?tab=b#top",{}]]}""")
+        h.latest().message("""{"e":[[10,"#top",{}],[10,"/native/x?tab=b#top",{}],[10,"?tab=b#top",{}]]}""")
         assertEquals(emptyList<String>(), h.latest().navPaths())
         // A different query, or a full navigate, is no fragment of it.
         h.latest().message("""{"e":[[10,"/native/x?tab=c#top",{}]]}""")
@@ -297,6 +297,15 @@ class NavigationTest {
         // An empty query is not an absent one.
         assertTrue(fragmentOf("/native/c#a", pageUrl("/native/c", "")))
         assertFalse(fragmentOf("/native/c?#a", pageUrl("/native/c", "")))
+        assertTrue(fragmentOf("/native/c?#a", pageUrl("/native/c", "").plus("?")))
+        // A query-only reference keeps the page's path (RFC 3986, as the JS URL).
+        assertTrue(fragmentOf("?q=1#x", pageUrl("/a", "q=1")))
+        assertFalse(fragmentOf("?q=2#x", pageUrl("/a", "q=1")))
+        assertFalse(fragmentOf("?#x", pageUrl("/a", "")))
+        // A page whose path needs encoding still resolves.
+        assertTrue(fragmentOf("#x", pageUrl("/a b", "")))
+        assertTrue(fragmentOf("/a%20b#x", pageUrl("/a b", "")))
+        assertFalse(fragmentOf("/a#x", pageUrl("/a b", "")))
     }
 
     // --- R6: a navigate a down socket cannot carry is held for the reconnect ---
