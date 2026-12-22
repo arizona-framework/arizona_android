@@ -48,6 +48,76 @@ private const val SYS_PONG = "1"
 private const val HEARTBEAT_MS = 30_000L
 private const val TAG = "AzClient"
 
+// The first reconnect attempt index whose backoff delay is the cap (10 s).
+private const val BACKOFF_CAP_ATTEMPT = 3
+
+// The fresh connections that answer navigates issued with no user input are
+// bounded (mirrors navLoadDelay in assets/js/arizona-connection.js): past
+// NAV_LOAD_MAX within NAV_LOAD_WINDOW each waits NAV_LOAD_FAILSAFE, and that slow
+// state sticks until NAV_LOAD_QUIET passes with none. Two pages whose navigates
+// fail over the socket but mount fresh, each navigating to the other on connect,
+// would otherwise reconnect to each other as fast as the server answers.
+private const val NAV_LOAD_WINDOW = 300_000L
+private const val NAV_LOAD_MAX = 10
+private const val NAV_LOAD_FAILSAFE = 30_000L
+private const val NAV_LOAD_QUIET = 30_000L
+
+/**
+ * Where the client's callbacks and timers run: the main looper in the app. A
+ * seam so the JVM tests can drive the reconnect paths on a virtual clock (the
+ * android.jar stubs make a real Handler a no-op there).
+ */
+internal interface Scheduler {
+    fun now(): Long
+
+    fun post(task: () -> Unit)
+
+    /** Run [task] after [delayMs]; the returned token cancels it. */
+    fun postDelayed(delayMs: Long, task: () -> Unit): Any
+
+    fun cancel(token: Any)
+}
+
+private class MainScheduler : Scheduler {
+    private val handler = Handler(Looper.getMainLooper())
+
+    override fun now(): Long = System.currentTimeMillis()
+
+    override fun post(task: () -> Unit) {
+        handler.post(task)
+    }
+
+    override fun postDelayed(delayMs: Long, task: () -> Unit): Any {
+        val r = Runnable(task)
+        handler.postDelayed(r, delayMs)
+        return r
+    }
+
+    override fun cancel(token: Any) {
+        handler.removeCallbacks(token as Runnable)
+    }
+}
+
+// A navigate sent on the open socket, owed a reply. `acted`: the view had user
+// input when it was issued (see `userActed`).
+private class OwedNav(val path: String, val qs: String, val acted: Boolean)
+
+// The navigation a down socket could not carry: issued while down, or owed a
+// reply a close lost (`lost`). `dials` is the connect attempts started when it
+// was pended.
+private class PendingNav(
+    val path: String,
+    val qs: String,
+    val dials: Int,
+    val lost: Boolean,
+    val acted: Boolean,
+) {
+    val target: String get() = if (qs.isEmpty()) path else "$path?$qs"
+}
+
+// A fresh connection answering a navigate issued with no user input.
+private class NavLoad(val t: Long, val slow: Boolean)
+
 /**
  * Connects to an Arizona server's WebSocket and renders its `?native` view.
  *
@@ -59,10 +129,16 @@ private const val TAG = "AzClient"
 class AzClient(baseUrl: String, path: String) {
     private val wsBase = baseUrl.replaceFirst("http", "ws") + "/ws?_az_path="
 
-    // The reconnect URL. Updated in navigate() to the navigated path, so a dropped
-    // socket re-mounts where the user is, not the launch path (mirrors the browser
-    // worker updating _wsUrl on navigate).
-    private var wsUrl = wsBase + java.net.URLEncoder.encode(path, "UTF-8") + "&_az_reconnect=1"
+    // The page on screen, the path and query as a navigate asked for them (as
+    // written, the way the web client keeps `_shownPath`/`_shownQs`).
+    private var shownPath = path.split("?", limit = 2)[0]
+    private var shownQs = path.split("?", limit = 2).getOrElse(1) { "" }
+
+    // The reconnect URL: the page on screen, path and query. It moves only when a
+    // navigate's reply arrives that put its page on screen (see [dialPage]), never
+    // when a navigate is sent: a navigate the server refuses or redirects must not
+    // leave the reconnect dialing a page that was never shown.
+    private var wsUrl = reconnectUrl(wsBase, path)
 
     /** The current root widget node; `null` until the first frame arrives. */
     val root: MutableState<Node?> = mutableStateOf(null)
@@ -77,8 +153,18 @@ class AzClient(baseUrl: String, path: String) {
     // child (which share a fingerprint's az values) don't collide.
     @VisibleForTesting
     internal val views = HashMap<String, MutableMap<String, Node>>()
-    private val main = Handler(Looper.getMainLooper())
-    private val http = OkHttpClient()
+    // Where callbacks and timers run (the main looper); replaced by the JVM tests.
+    @VisibleForTesting
+    internal var scheduler: Scheduler = MainScheduler()
+    private val http by lazy { OkHttpClient() }
+
+    // Opens a socket to a URL, reporting to the listener; replaced by the JVM
+    // tests with a fake transport.
+    @VisibleForTesting
+    internal var dialer: (String, WebSocketListener) -> WebSocket = { url, listener ->
+        http.newWebSocket(Request.Builder().url(url).build(), listener)
+    }
+
     // Settable by tests so a JVM test can assert on what the client TRANSMITS
     // (a frame's effects, as opposed to the open handshake [handleOpen] covers).
     @VisibleForTesting
@@ -91,33 +177,87 @@ class AzClient(baseUrl: String, path: String) {
     @Volatile
     private var closing = false
     private var reconnectAttempt = 0
+    private var reconnectTimer: Any? = null
 
     // When the open socket's view last mounted (an OP_REPLACE), or null before it
     // has: only a working session resets the backoff (see [resetsBackoff]).
     @VisibleForTesting
     internal var mountedAt: Long? = null
 
+    // Reconnect to the page on screen (mirrors the web client). `live`: the
+    // current socket is open. `mountProof`: its first mount has not arrived yet.
+    // `ended`: the last socket closed with a deliberate end (1000), so no reconnect
+    // is coming. `navOwed` holds the navigates sent on the open socket by reply
+    // ref; `pendingNav` is the one a down socket could not carry -- issued while
+    // down, or owed a reply a close lost -- sent once the reconnect's OP_REPLACE has
+    // put the page on screen back.
+    private var live = false
+    private var mountProof = false
+    private var ended = false
+    private var nextRef = 1
+    private val navOwed = LinkedHashMap<Int, OwedNav>()
+    private var pendingNav: PendingNav? = null
+
+    // The reply ref of the last navigate sent: a reply to an older one runs no
+    // navigation (newer wins).
+    private var lastNavRef: Int? = null
+
+    // Connect attempts started so far, and whether the last one was scheduled at
+    // the backoff's cap: a pending navigation records the count when pended, and
+    // once an attempt started after it fails without opening, no socket is about to
+    // carry it, so it connects fresh to its page -- one a close lost only once an
+    // attempt at the cap fails, so a restart has time to come back.
+    private var dials = 0
+    private var dialCapped = false
+    private var nextCapped = false
+
+    // While a server frame's effects run: what they send is no user input.
+    private var inFrame = false
+
+    // A person acted on the view on screen since it mounted: the UI layer called
+    // [noteUserInput] from a real touch or key handler ([tap] does). A bare app
+    // [navigate]/[pushEvent] is no person. Set to the issuing navigate's own
+    // `acted` when its reply mounts the view, cleared at any other mount.
+    private var userActed = false
+
+    // While the effects of the reply to a navigate issued with no input run.
+    private var answeringNav = false
+
+    // The fresh connection of a bounded full navigate is waiting its delay.
+    private var delayedReopen = false
+
+    // The fresh connections answering navigates issued with no input.
+    private var navLoads: List<NavLoad> = emptyList()
+
     // Heartbeat state, touched only on the main thread (like reconnectAttempt).
-    // A self-rescheduling Runnable is the Handler equivalent of setInterval.
+    // A self-rescheduling task is the Handler equivalent of setInterval.
     private var heartbeatPending = false
-    private val heartbeat = object : Runnable {
-        override fun run() {
-            val sock = ws ?: return
-            if (heartbeatPending) {
-                sock.cancel() // missed pong -> drop -> reconnect via onFailure
-                return
-            }
-            heartbeatPending = true
-            sock.send(SYS_PING)
-            main.postDelayed(this, HEARTBEAT_MS)
+    private var heartbeatTimer: Any? = null
+
+    private fun heartbeatTick() {
+        heartbeatTimer = null
+        val sock = ws ?: return
+        if (heartbeatPending) {
+            sock.cancel() // missed pong -> drop -> reconnect via onFailure
+            return
         }
+        heartbeatPending = true
+        sock.send(SYS_PING)
+        heartbeatTimer = scheduler.postDelayed(HEARTBEAT_MS, ::heartbeatTick)
     }
 
-    fun connect() {
+    fun connect() = open()
+
+    // Open (or reopen) the socket -- the initial connect and each reconnect, which
+    // re-mounts via _az_reconnect=1 and re-applies the OP_REPLACE the server sends.
+    private fun open() {
         status.value = ConnStatus.CONNECTING
         mountedAt = null
-        ws = http.newWebSocket(
-            Request.Builder().url(wsUrl).build(),
+        ended = false
+        dials++
+        dialCapped = nextCapped
+        ws = dialer(
+            wsUrl,
             object : WebSocketListener() {
                 // Every callback runs on main, where it is dropped unless it
                 // belongs to the current socket: a socket `reload` retired still
@@ -125,11 +265,11 @@ class AzClient(baseUrl: String, path: String) {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     // On main so the fingerprint cache is only ever read/written
                     // from one thread (the op applier owns it).
-                    main.post { if (webSocket === ws) handleOpen(webSocket::send) }
+                    scheduler.post { if (webSocket === ws) handleOpen(webSocket::send) }
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    main.post { if (webSocket === ws) handleText(text) }
+                    scheduler.post { if (webSocket === ws) handleText(text) }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -165,20 +305,49 @@ class AzClient(baseUrl: String, path: String) {
             Log.w(TAG, "unparseable frame; skipping", e)
             return
         }
-        msg["o"]?.jsonArray?.let { ops ->
-            // An OP_REPLACE is a mount: the reconnect's first render, or a
-            // navigate's new view.
-            if (ops.any { (it as? JsonArray)?.getOrNull(0)?.jsonPrimitive?.intOrNull == Op.REPLACE }) {
-                mountedAt = System.currentTimeMillis()
-            }
+        val ops = msg["o"] as? JsonArray
+        val allEffects = msg["e"] as? JsonArray
+        // An OP_REPLACE is a mount: the reconnect's first render, or a
+        // navigate's new view.
+        val mounted =
+            ops?.any { (it as? JsonArray)?.getOrNull(0)?.jsonPrimitive?.intOrNull == Op.REPLACE } == true
+        val ref = (msg["r"] as? JsonPrimitive)?.intOrNull
+        val nav = ref?.let { navOwed[it] }
+        if (mounted) {
+            mountedAt = scheduler.now()
+            // A navigate reply's mount keeps its navigate's input.
+            userActed = nav?.acted == true
+        }
+        // Newer wins: the reply to an older navigate than the last one sent runs
+        // no navigation.
+        val effects =
+            if (nav != null && ref != lastNavRef) allEffects?.filterNot(::isNavigation) else allEffects
+        if (nav != null) {
+            navOwed.remove(ref)
+            // A navigate's reply that put its page on screen moves the reconnect
+            // there; one that navigates again moves nothing.
+            if (!navigates(allEffects, pageUrl(nav.path, nav.qs))) dialPage(nav.path, nav.qs)
+        }
+        if (ops != null) {
             applyOps(ops)
             status.value = ConnStatus.CONNECTED
         }
         // Handler-returned effects: dispatch the portable ones, skip web-only
         // effects (set_title, dispatch_event, ...). Isolated per effect, like the
         // ops -- a malformed command must cost that command.
-        msg["e"]?.jsonArray?.let { effects ->
-            for (eff in effects) runEffectSafe(eff)
+        inFrame = true
+        answeringNav = nav != null && !nav.acted
+        try {
+            effects?.forEach(::runEffectSafe)
+        } finally {
+            inFrame = false
+            answeringNav = false
+        }
+        // The socket's first mount put the page on screen back: send the
+        // navigation it could not carry.
+        if (mounted && mountProof) {
+            mountProof = false
+            replayPendingNav()
         }
     }
 
@@ -203,6 +372,8 @@ class AzClient(baseUrl: String, path: String) {
      */
     @VisibleForTesting
     internal fun handleOpen(send: (String) -> Unit) {
+        live = true
+        mountProof = true
         send(cachedFpsFrame())
         startHeartbeat()
     }
@@ -226,32 +397,67 @@ class AzClient(baseUrl: String, path: String) {
     // All on the main thread, so reconnectAttempt is touched from one thread only.
     // Mirrors the JS reference client's onclose.
     private fun scheduleReconnect(webSocket: WebSocket, code: Int) {
-        main.post {
-            if (webSocket !== ws) return@post
-            stopHeartbeat() // the old socket is dead; the new one restarts it
-            status.value = ConnStatus.DISCONNECTED
-            if (closing || code == 1000) return@post
-            if (resetsBackoff(code, mountedAt, System.currentTimeMillis())) reconnectAttempt = 0
-            main.postDelayed({ if (!closing) connect() }, backoffDelayMs(reconnectAttempt++))
+        scheduler.post { if (webSocket === ws) handleClose(code) }
+    }
+
+    private fun handleClose(code: Int) {
+        stopHeartbeat() // the old socket is dead; the new one restarts it
+        status.value = ConnStatus.DISCONNECTED
+        // An attempt that never opened.
+        val failedAttempt = !live
+        live = false
+        mountProof = false
+        // The last navigate owed a reply becomes the pending one, whatever the
+        // close: the server answers a navigate it could not complete with a full
+        // navigate, so one still owed is not one it failed (one whose reply this
+        // client lost may run again: a navigation must be idempotent).
+        val last = navOwed.values.lastOrNull()
+        navOwed.clear()
+        if (last != null) pendingNav = PendingNav(last.path, last.qs, dials, lost = true, acted = last.acted)
+        if (closing) {
+            pendingNav = null
+            return
+        }
+        // No reconnect follows a deliberate end (1000): a pending navigation
+        // connects fresh to its page, as the browser loads it.
+        if (code == 1000) {
+            val pending = pendingNav
+            pendingNav = null
+            if (pending != null) reload(pending.target) else ended = true
+            return
+        }
+        val pending = pendingNav
+        if (failedAttempt && pending != null && dials > pending.dials && (!pending.lost || dialCapped)) {
+            reload(pending.target)
+            return
+        }
+        if (resetsBackoff(code, mountedAt, scheduler.now())) reconnectAttempt = 0
+        nextCapped = reconnectAttempt >= BACKOFF_CAP_ATTEMPT
+        reconnectTimer = scheduler.postDelayed(backoffDelayMs(reconnectAttempt++)) {
+            reconnectTimer = null
+            if (!closing) open()
         }
     }
 
     // Ping every 30s; a pong still pending at the next tick means the socket is
     // silently dead. Idempotent -- drops any prior loop before starting one.
     private fun startHeartbeat() {
-        main.removeCallbacks(heartbeat)
-        heartbeatPending = false
-        main.postDelayed(heartbeat, HEARTBEAT_MS)
+        stopHeartbeat()
+        heartbeatTimer = scheduler.postDelayed(HEARTBEAT_MS, ::heartbeatTick)
     }
 
     private fun stopHeartbeat() {
-        main.removeCallbacks(heartbeat)
+        heartbeatTimer?.let(scheduler::cancel)
+        heartbeatTimer = null
         heartbeatPending = false
     }
 
     fun close() {
         closing = true
         stopHeartbeat()
+        reconnectTimer?.let(scheduler::cancel)
+        reconnectTimer = null
+        delayedReopen = false
         ws?.close(1000, null)
     }
 
@@ -261,11 +467,24 @@ class AzClient(baseUrl: String, path: String) {
         ws?.cancel()
     }
 
+    /**
+     * A person acted: the UI layer calls this from a real touch or key handler
+     * ([tap] does). A navigate issued with no input since the view mounted (one a
+     * view makes on connect) is what a reconnect loop is made of, so the fresh
+     * connections answering those are bounded; one answering a person's input is
+     * theirs and never waits.
+     */
+    fun noteUserInput() {
+        userActed = true
+    }
+
     /** Fire the command read from a node's tap prop (e.g. `on_tap`), routing the
      *  event to the node's enclosing view (the root, or a stateful child). A prop
      *  that is not an array (a disabled command reads `false`) fires nothing. */
     fun tap(node: Node, prop: String = "on_tap") {
         (node.props[prop] as? JsonArray)?.let { cmds ->
+            // A tap is a person's touch.
+            noteUserInput()
             for (cmd in commands(cmds)) runEffect(cmd, strict = true, target = node.viewId)
         }
     }
@@ -282,12 +501,13 @@ class AzClient(baseUrl: String, path: String) {
                     payload = cmd.getOrNull(2)?.jsonObject ?: JsonObject(emptyMap()),
                     target = target,
                 )
-            Effect.NAVIGATE ->
-                if (isFullNavigate(cmd)) {
-                    reload(cmd[1].jsonPrimitive.content)
-                } else {
-                    navigate(cmd[1].jsonPrimitive.content)
-                }
+            Effect.NAVIGATE -> {
+                val url = cmd[1].jsonPrimitive.also { require(it.isString) { "malformed command: $cmd" } }.content
+                val full = isFullNavigate(cmd)
+                // A fragment of the page on screen has nothing to ask the server.
+                if (!full && fragmentOf(url, shownUrl())) return
+                if (full) reload(url) else navigate(url)
+            }
             else -> if (strict) error("unsupported command: $cmd")
         }
     }
@@ -295,22 +515,88 @@ class AzClient(baseUrl: String, path: String) {
     /**
      * SPA navigate: transition to a new view on the same socket (the server's
      * handle_navigate re-mounts and replies with OP_REPLACE). Mirrors the browser
-     * sending ['navigate', {path, qs}].
+     * sending ['navigate', {path, qs}, ref]. While the socket is down it is not
+     * sent: it becomes the pending navigation (the last one wins), sent once the
+     * reconnect has put the page on screen back -- once a page has mounted and no
+     * deliberate end (1000) stopped the reconnects: otherwise nothing proves a
+     * socket will open again, so it connects fresh to its page, as the browser
+     * loads it. After [close] nothing runs.
      */
     fun navigate(path: String) {
+        // A person navigating does not wait out a bounded fresh connection, nor
+        // land on the page it was for: it connects fresh to their page at once.
+        if (!inFrame && userActed && delayedReopen) {
+            reload(path)
+            return
+        }
+        navigate(path, userActed)
+    }
+
+    // `acted`: the view had user input when it was issued (see `userActed`).
+    private fun navigate(path: String, acted: Boolean) {
         val parts = path.split("?", limit = 2)
+        val p = parts[0]
+        val qs = parts.getOrElse(1) { "" }
+        if (closing) return
+        if (!live && (root.value == null || ended)) {
+            reload(path)
+            return
+        }
+        if (!live) {
+            // One to the page on screen leaves nothing to carry: drop the pending one.
+            pendingNav =
+                if (shownUrl() == pageUrl(p, qs)) null
+                else PendingNav(p, qs, dials, lost = false, acted = acted)
+            return
+        }
+        val ref = nextRef++
         val frame = buildJsonArray {
             add("navigate")
             addJsonObject {
-                put("path", kotlinx.serialization.json.JsonPrimitive(parts[0]))
-                put("qs", kotlinx.serialization.json.JsonPrimitive(parts.getOrElse(1) { "" }))
+                put("path", JsonPrimitive(p))
+                put("qs", JsonPrimitive(qs))
             }
+            add(ref)
         }
         ws?.send(frame.toString())
-        // Keep the reconnect URL in sync with the navigated route, so a drop
-        // re-mounts here, not the launch path. Reconnect is a fresh mount, so only
-        // _az_path (the route) matters.
-        wsUrl = wsBase + java.net.URLEncoder.encode(parts[0], "UTF-8") + "&_az_reconnect=1"
+        // Owed a reply, and it supersedes the pending one.
+        lastNavRef = ref
+        pendingNav = null
+        navOwed[ref] = OwedNav(p, qs, acted)
+    }
+
+    // Send the pending navigation, unless it names the page on screen -- the one
+    // the reconnect just mounted.
+    private fun replayPendingNav() {
+        val pending = pendingNav ?: return
+        pendingNav = null
+        if (shownUrl() == pageUrl(pending.path, pending.qs)) return
+        navigate(pending.target, pending.acted)
+    }
+
+    // Record a fresh connection answering a navigate issued with no input, and
+    // return how long it must wait: 0 within the bound, NAV_LOAD_FAILSAFE past it.
+    private fun navLoadDelay(): Long {
+        val now = scheduler.now()
+        val recent = navLoads.filter { now - it.t < NAV_LOAD_WINDOW }
+        val last = recent.maxByOrNull { it.t }
+        val slow =
+            recent.size >= NAV_LOAD_MAX || (last != null && last.slow && now - last.t < NAV_LOAD_QUIET)
+        val delay = if (slow) NAV_LOAD_FAILSAFE else 0L
+        navLoads = recent + NavLoad(now + delay, slow)
+        return delay
+    }
+
+    // The page on screen, as a URL fragments resolve against.
+    private fun shownUrl() = pageUrl(shownPath, shownQs)
+
+    // Point the reconnect at the page on screen: the route in `_az_path`, the
+    // query as plain params beside the framework ones (the way the browser
+    // connect carries them).
+    private fun dialPage(path: String, qs: String) {
+        shownPath = path
+        shownQs = qs
+        wsUrl = reconnectUrl(wsBase, if (qs.isEmpty()) path else "$path?$qs")
     }
 
     /**
@@ -321,12 +607,32 @@ class AzClient(baseUrl: String, path: String) {
      * mount anew. A refused upgrade then takes the normal backoff.
      */
     private fun reload(path: String) {
-        wsUrl = reconnectUrl(wsBase, path)
+        if (closing) return
+        val parts = path.split("?", limit = 2)
+        dialPage(parts[0], parts.getOrElse(1) { "" })
         stopHeartbeat()
         val old = ws
         ws = null // retired first, so its close is ignored (see the listener)
-        old?.cancel()
-        connect()
+        // A fresh page: nothing the old one owed or held back carries over.
+        live = false
+        mountProof = false
+        navOwed.clear()
+        pendingNav = null
+        old?.close(1000, null)
+        // One answering a navigate issued with no input is bounded.
+        val delay = if (answeringNav) navLoadDelay() else 0L
+        reconnectTimer?.let(scheduler::cancel)
+        reconnectTimer = null
+        delayedReopen = delay > 0
+        if (delay == 0L) {
+            open()
+        } else {
+            reconnectTimer = scheduler.postDelayed(delay) {
+                reconnectTimer = null
+                delayedReopen = false
+                open()
+            }
+        }
     }
 
     // Send an event frame [ViewId, Event, Payload]. ViewId defaults to the root
@@ -617,6 +923,56 @@ internal fun reconnectUrl(wsBase: String, target: String): String {
 @VisibleForTesting
 internal fun isFullNavigate(cmd: JsonArray): Boolean =
     (cmd.getOrNull(2) as? JsonObject)?.get("full")?.jsonPrimitive?.booleanOrNull == true
+
+/**
+ * Is [cmd] a navigation this client runs? Only a bare navigate is one: a
+ * `transition` (and whatever it wraps) and a `patch` are web-only effects
+ * [AzClient] skips, like every effect but push_event and navigate.
+ */
+private fun isNavigation(cmd: JsonElement): Boolean =
+    cmd is JsonArray && (cmd.getOrNull(0) as? JsonPrimitive)?.let { !it.isString && it.intOrNull == Effect.NAVIGATE } == true
+
+/**
+ * Does an effect list navigate away from [page] (a URL), the page a navigate's
+ * reply answers for? Such a reply is itself a navigation (a redirect, a full
+ * navigate), so the page it asked for did not go on screen. One that only names a
+ * fragment of that page, and is no full navigate, has nothing to ask the server.
+ * A reply whose navigation this client skips put its page on screen.
+ */
+@VisibleForTesting
+internal fun navigates(effects: JsonArray?, page: String): Boolean =
+    effects.orEmpty().any { c ->
+        isNavigation(c) &&
+            (isFullNavigate(c.jsonArray) || !fragmentOf(c.jsonArray.getOrNull(1), page))
+    }
+
+/**
+ * Does [url], resolved against [page], name a fragment of it (the same path and
+ * query, an empty one included)? A native client has no `<base>`: the page is the
+ * base its URLs resolve against.
+ */
+@VisibleForTesting
+internal fun fragmentOf(url: JsonElement?, page: String): Boolean {
+    if (url !is JsonPrimitive || !url.isString) return false
+    return fragmentOf(url.content, page)
+}
+
+@VisibleForTesting
+internal fun fragmentOf(url: String, page: String): Boolean =
+    try {
+        val p = java.net.URI(page)
+        val u = p.resolve(java.net.URI(url))
+        u.rawFragment != null && u.rawPath == p.rawPath && u.rawQuery == p.rawQuery
+    } catch (e: java.net.URISyntaxException) {
+        false
+    } catch (e: IllegalArgumentException) {
+        false
+    }
+
+/** A page as a URL fragments resolve against. */
+@VisibleForTesting
+internal fun pageUrl(path: String, qs: String): String =
+    "http://page$path" + (if (qs.isEmpty()) "" else "?$qs")
 
 @VisibleForTesting
 internal fun commands(cmds: JsonArray): List<JsonArray> =

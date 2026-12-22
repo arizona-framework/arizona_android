@@ -352,6 +352,8 @@ class DispatchTest {
         val client = newClient()
         val ws = RecordingWebSocket()
         client.ws = ws
+        // Open, so the navigate goes out rather than waiting for a reconnect.
+        client.handleOpen { }
         client.handleText(
             """{"o":[[8,"native_x",{"f":"R","s":$rootStatics,"d":["native_x",""]}]],""" +
                 """"e":[[0,"saved",{"id":"1"}],[0],[10,"/done?x=1"]]}""",
@@ -359,7 +361,7 @@ class DispatchTest {
         assertEquals(
             listOf(
                 """["native_x","saved",{"id":"1"}]""",
-                """["navigate",{"path":"/done","qs":"x=1"}]""",
+                """["navigate",{"path":"/done","qs":"x=1"},1]""",
             ),
             ws.sent,
         )

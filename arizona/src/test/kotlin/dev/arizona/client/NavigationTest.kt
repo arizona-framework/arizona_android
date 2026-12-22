@@ -1,0 +1,611 @@
+package dev.arizona.client
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Reconnect to the page on screen: what the reconnect dials moves only when a
+ * navigate's reply arrives that put its page there, and a navigation a down
+ * socket could not carry goes out once the reconnect has put that page back.
+ * Driven through a fake transport on a virtual clock, socket callbacks and all.
+ * Mirrors the "reconnect to the page on screen" cases of arizona's
+ * e2e/utils/json_client.test.js.
+ *
+ * Run with ./gradlew :arizona:testDebugUnitTest
+ */
+class NavigationTest {
+    private val rootStatics =
+        """["{\"type\":\"Column\",\"az\":\"R-0\",\"az_view\":true,\"id\":",""" +
+            """",\"children\":[{\"type\":\"#slot\",\"az\":\"R-0t0\",\"children\":[","]}]}"]"""
+
+    /** A virtual clock: [post] runs at once, delayed tasks run as [advance] reaches them. */
+    private class FakeScheduler : Scheduler {
+        var time = 1_000_000L
+        private var seq = 0
+        private val tasks = mutableListOf<Task>()
+
+        private class Task(val at: Long, val seq: Int, val run: () -> Unit)
+
+        override fun now() = time
+
+        override fun post(task: () -> Unit) = task()
+
+        override fun postDelayed(delayMs: Long, task: () -> Unit): Any =
+            Task(time + delayMs, seq++, task).also { tasks += it }
+
+        override fun cancel(token: Any) {
+            tasks.remove(token)
+        }
+
+        fun advance(ms: Long) {
+            val end = time + ms
+            while (true) {
+                val next =
+                    tasks.filter { it.at <= end }.minWithOrNull(compareBy({ it.at }, { it.seq })) ?: break
+                tasks.remove(next)
+                time = next.at
+                next.run()
+            }
+            time = end
+        }
+    }
+
+    /** One dialed socket: records what the client sends, and plays the server's side. */
+    private class FakeSocket(val url: String, private val listener: WebSocketListener) : WebSocket {
+        val sent = mutableListOf<String>()
+        var closedWith: Int? = null
+
+        override fun send(text: String): Boolean = sent.add(text)
+
+        override fun send(bytes: ByteString): Boolean = error("unexpected binary frame")
+
+        override fun request(): Request = Request.Builder().url(url.replaceFirst("ws", "http")).build()
+
+        override fun queueSize(): Long = 0
+
+        override fun close(code: Int, reason: String?): Boolean {
+            closedWith = code
+            return true
+        }
+
+        override fun cancel() {}
+
+        fun open() =
+            listener.onOpen(
+                this,
+                Response.Builder().request(request()).protocol(Protocol.HTTP_1_1).code(101).message("").build(),
+            )
+
+        fun message(text: String) = listener.onMessage(this, text)
+
+        /** The server closes with [code]. */
+        fun close(code: Int) = listener.onClosed(this, code, "")
+
+        /** An attempt that fails without opening (or an abrupt drop). */
+        fun fail() = listener.onFailure(this, java.io.IOException("refused"), null)
+
+        /** The `navigate` frames sent on this socket. */
+        fun navs(): List<JsonArray> =
+            sent.filter { it.startsWith("[") }
+                .map { Json.parseToJsonElement(it).jsonArray }
+                .filter { (it[0] as? JsonPrimitive)?.content == "navigate" }
+
+        /** The paths of the navigate frames sent on this socket. */
+        fun navPaths(): List<String> = navs().map { it[1].jsonObject["path"]!!.jsonPrimitive.content }
+
+        fun lastNavRef(): Int = navs().last()[2].jsonPrimitive.content.toInt()
+    }
+
+    private class Harness(path: String = "/native/x") {
+        val sched = FakeScheduler()
+        val sockets = mutableListOf<FakeSocket>()
+        val client = AzClient("http://h", path).also {
+            it.scheduler = sched
+            it.dialer = { url, listener -> FakeSocket(url, listener).also(sockets::add) }
+        }
+
+        fun latest() = sockets.last()
+    }
+
+    private fun replace(id: String, ref: Int? = null, effects: String? = null): String =
+        "{" + (ref?.let { """"r":$it,""" } ?: "") + (effects?.let { """"e":$it,""" } ?: "") +
+            """"o":[[8,"$id",{"f":"R","s":$rootStatics,"d":["$id",""]}]]}"""
+
+    private fun reply(ref: Int, effects: String) = """{"r":$ref,"e":$effects}"""
+
+    private fun fullNav(to: String) = """[[10,"$to",{"full":true,"replace":true}]]"""
+
+    private fun path(url: String) = url.replaceFirst("ws", "http").toHttpUrl().queryParameter("_az_path")
+
+    private fun param(url: String, name: String) = url.replaceFirst("ws", "http").toHttpUrl().queryParameter(name)
+
+    /** Connected, with the launch page mounted. */
+    private fun connected(path: String = "/native/x"): Harness =
+        Harness(path).also {
+            it.client.connect()
+            it.latest().open()
+            it.latest().message(replace("native_x"))
+        }
+
+    /** Drop the socket abnormally and open the reconnect. */
+    private fun Harness.redial(code: Int = 1006): FakeSocket {
+        if (code == 1006) latest().fail() else latest().close(code)
+        sched.advance(15_000)
+        latest().open()
+        return latest()
+    }
+
+    /** Let the reconnect timer start the next attempt, then fail it without opening. */
+    private fun Harness.failNextAttempt() {
+        val n = sockets.size
+        sched.advance(15_000)
+        assertEquals(n + 1, sockets.size)
+        latest().fail()
+    }
+
+    /** The open socket's view navigates on its own (a push), answered with a full one. */
+    private fun Harness.bounceOnce(to: String) {
+        val sock = latest()
+        sock.message("""{"e":[[10,"$to",{}]]}""")
+        sock.message(reply(sock.lastNavRef(), fullNav(to)))
+    }
+
+    /** Ten no-person bounces: the next fresh connection answering one is past the bound. */
+    private fun Harness.fillNavLoads() {
+        repeat(10) { i ->
+            val n = sockets.size
+            bounceOnce(if (i % 2 == 0) "/native/b" else "/native/a")
+            assertEquals(n + 1, sockets.size)
+            latest().open()
+            latest().message(replace("native_x"))
+        }
+    }
+
+    // --- R5: a navigate carries a reply ref ---
+
+    @Test
+    fun tagsANavigateWithAReplyRef() {
+        val h = connected()
+        h.client.navigate("/native/b?x=1")
+        assertEquals("""["navigate",{"path":"/native/b","qs":"x=1"},1]""", h.latest().sent.last())
+    }
+
+    // --- R4: the reconnect dials the page on screen, path and query ---
+
+    @Test
+    fun doesNotMoveTheReconnectWhenANavigateIsSent() {
+        val h = connected()
+        h.client.navigate("/native/b?x=1")
+        val sock = h.redial()
+        assertEquals("/native/x", path(sock.url))
+        assertNull(param(sock.url, "x"))
+    }
+
+    @Test
+    fun movesTheReconnectWhenTheReplyPutThePageOnScreen() {
+        val h = connected()
+        h.client.navigate("/native/b?x=1")
+        h.latest().message(replace("native_b", ref = h.latest().lastNavRef()))
+        val sock = h.redial()
+        assertEquals("/native/b", path(sock.url))
+        assertEquals("1", param(sock.url, "x"))
+    }
+
+    @Test
+    fun keepsTheLaunchQueryOnEveryReconnect() {
+        val h = connected("/native/x?tab=b")
+        assertEquals("/native/x", path(h.sockets[0].url))
+        assertEquals("b", param(h.sockets[0].url, "tab"))
+        val sock = h.redial()
+        assertEquals("/native/x", path(sock.url))
+        assertEquals("b", param(sock.url, "tab"))
+    }
+
+    @Test
+    fun doesNotMoveTheReconnectWhenTheReplyNavigatesAgain() {
+        val h = connected()
+        h.client.navigate("/native/gated")
+        h.latest().message(reply(h.latest().lastNavRef(), """[[10,"/native/login",{"replace":true}]]"""))
+        val sock = h.redial()
+        assertEquals("/native/x", path(sock.url))
+        // The redirect's own navigate, lost with the socket, goes out after the mount.
+        sock.message(replace("native_x"))
+        assertEquals(listOf("/native/login"), sock.navPaths())
+    }
+
+    // --- R10: a fragment of the page on screen asks the server nothing ---
+
+    @Test
+    fun movesTheReconnectWhenTheReplyOnlyNavigatesToAFragmentOfThePage() {
+        val h = connected()
+        h.client.navigate("/native/b?x=1")
+        h.latest().message(
+            replace("native_b", ref = h.latest().lastNavRef(), effects = """[[10,"#bottom",{}]]"""),
+        )
+        // A fragment has nothing to ask the server: no frame goes out for it.
+        assertEquals(1, h.latest().navs().size)
+        assertEquals("/native/b", path(h.redial().url))
+    }
+
+    @Test
+    fun sendsNoNavigateToAFragmentOfThePageOnScreen() {
+        val h = connected("/native/x?tab=b")
+        h.latest().message("""{"e":[[10,"#top",{}],[10,"/native/x?tab=b#top",{}]]}""")
+        assertEquals(emptyList<String>(), h.latest().navPaths())
+        // A different query, or a full navigate, is no fragment of it.
+        h.latest().message("""{"e":[[10,"/native/x?tab=c#top",{}]]}""")
+        assertEquals(listOf("/native/x"), h.latest().navPaths())
+    }
+
+    @Test
+    fun tellsAFragmentOfThePageFromAnotherPage() {
+        val page = pageUrl("/native/b", "x=1")
+        assertTrue(fragmentOf("#a", page))
+        assertTrue(fragmentOf("/native/b?x=1#a", page))
+        assertTrue(fragmentOf("#", page))
+        assertFalse(fragmentOf("/native/b?x=2#a", page))
+        assertFalse(fragmentOf("/native/b#a", page))
+        assertFalse(fragmentOf("/native/b?x=1", page))
+        assertFalse(fragmentOf("/native/c#a", page))
+        // An empty query is not an absent one.
+        assertTrue(fragmentOf("/native/c#a", pageUrl("/native/c", "")))
+        assertFalse(fragmentOf("/native/c?#a", pageUrl("/native/c", "")))
+    }
+
+    // --- R6: a navigate a down socket cannot carry is held for the reconnect ---
+
+    @Test
+    fun sendsANavigateWhoseReplyACloseLostAgainAfterTheReconnectMounts() {
+        val h = connected()
+        h.client.navigate("/native/b")
+        val sock = h.redial()
+        assertEquals(emptyList<String>(), sock.navPaths())
+        sock.message(replace("native_x"))
+        assertEquals(listOf("/native/b"), sock.navPaths())
+    }
+
+    @Test
+    fun holdsANavigateIssuedWhileDownTheLastOneWinningForTheReconnect() {
+        val h = connected()
+        h.latest().fail()
+        h.client.navigate("/native/a")
+        h.client.navigate("/native/b")
+        h.sched.advance(15_000)
+        val sock = h.latest()
+        sock.open()
+        assertEquals("/native/x", path(sock.url))
+        sock.message(replace("native_x"))
+        assertEquals(listOf("/native/b"), sock.navPaths())
+        assertEquals("""["navigate",{"path":"/native/b","qs":""},1]""", sock.sent.last())
+    }
+
+    @Test
+    fun dropsAPendingNavigateNamingThePageOnScreen() {
+        val h = connected()
+        h.latest().fail()
+        h.client.navigate("/native/x")
+        // Nothing goes out on the dead socket.
+        assertEquals(emptyList<String>(), h.sockets[0].navPaths())
+        h.sched.advance(15_000)
+        h.latest().open()
+        h.latest().message(replace("native_x"))
+        assertEquals(emptyList<String>(), h.latest().navs())
+    }
+
+    @Test
+    fun dropsAPendingNavigateWhenOneToThePageOnScreenFollowsIt() {
+        val h = connected()
+        h.latest().fail()
+        h.client.navigate("/native/b")
+        h.client.navigate("/native/x")
+        assertEquals(emptyList<String>(), h.sockets[0].navPaths())
+        h.failNextAttempt()
+        assertEquals("/native/x", path(h.latest().url))
+        // No fresh connect: nothing was pending.
+        assertEquals(2, h.sockets.size)
+        h.sched.advance(15_000)
+        h.latest().open()
+        h.latest().message(replace("native_x"))
+        assertEquals(emptyList<String>(), h.latest().navs())
+    }
+
+    @Test
+    fun sendsAgainANavigateACrashLostOnceThePageOnScreenIsBack() {
+        for (code in listOf(4500, 4501)) {
+            val h = connected()
+            h.client.navigate("/native/b")
+            val sock = h.redial(code)
+            assertEquals("/native/x", path(sock.url))
+            sock.message(replace("native_x"))
+            assertEquals(listOf("/native/b"), sock.navPaths())
+        }
+    }
+
+    // --- R7: when no socket is coming, a pending navigate connects fresh ---
+
+    @Test
+    fun connectsFreshToAPendingNavigateAfterADeliberateEnd() {
+        val h = connected()
+        h.client.navigate("/native/b?x=1")
+        h.latest().close(1000)
+        assertEquals(2, h.sockets.size)
+        assertEquals("/native/b", path(h.latest().url))
+        assertEquals("1", param(h.latest().url, "x"))
+    }
+
+    @Test
+    fun connectsFreshToANavigateIssuedAfterADeliberateEnd() {
+        val h = connected()
+        h.latest().close(1000)
+        h.sched.advance(60_000)
+        assertEquals(1, h.sockets.size)
+        h.client.navigate("/native/b")
+        assertEquals(2, h.sockets.size)
+        assertEquals("/native/b", path(h.latest().url))
+    }
+
+    @Test
+    fun connectsFreshToANavigateBeforeTheFirstMount() {
+        for (failed in listOf(false, true)) {
+            val h = Harness()
+            h.client.connect()
+            if (failed) h.latest().fail()
+            h.client.navigate("/native/b")
+            assertEquals(2, h.sockets.size)
+            assertEquals("/native/b", path(h.latest().url))
+            h.latest().open()
+            h.latest().message(replace("native_b"))
+            assertEquals(emptyList<String>(), h.latest().navs())
+            assertEquals("native_b", h.client.root.value!!.viewId)
+        }
+    }
+
+    @Test
+    fun connectsFreshToANavigateIssuedWhileDownOnceALaterAttemptFails() {
+        val h = connected()
+        h.latest().fail()
+        h.client.navigate("/native/b")
+        // Nothing goes out on the dead socket.
+        assertEquals(emptyList<String>(), h.sockets[0].navPaths())
+        h.failNextAttempt()
+        // The attempt that failed still dialed the page on screen ...
+        assertEquals("/native/x", path(h.sockets[1].url))
+        // ... and, no socket being about to carry it, a fresh connect to the
+        // pending page follows at once, as the browser loads it.
+        assertEquals(3, h.sockets.size)
+        assertEquals("/native/b", path(h.latest().url))
+    }
+
+    @Test
+    fun waitsWhileTheAttemptInFlightWhenTheNavigateWasIssuedFails() {
+        val h = connected()
+        h.latest().fail()
+        h.sched.advance(15_000) // an attempt starts
+        h.client.navigate("/native/b") // pended while it is in flight
+        h.latest().fail() // it fails
+        h.sched.advance(15_000)
+        assertEquals("/native/x", path(h.latest().url))
+        h.latest().fail() // one started after the pend fails
+        assertEquals("/native/b", path(h.latest().url))
+    }
+
+    @Test
+    fun connectsFreshToANavigateACloseLostOnlyOnceAnAttemptAtTheCapFails() {
+        val h = connected()
+        h.client.navigate("/native/b")
+        h.latest().fail() // the reply is lost
+        repeat(3) {
+            h.failNextAttempt() // 1 s, 2 s, 5 s
+            assertEquals("/native/x", path(h.latest().url))
+        }
+        h.failNextAttempt() // at the 10 s cap
+        assertEquals("/native/b", path(h.latest().url))
+    }
+
+    @Test
+    fun anAttemptThatOpensAndClosesBeforeItsMountConnectsNowhereFresh() {
+        val h = connected()
+        h.latest().fail()
+        h.client.navigate("/native/b")
+        h.sched.advance(15_000)
+        h.latest().open()
+        h.latest().fail()
+        h.sched.advance(15_000)
+        assertEquals("/native/x", path(h.latest().url))
+        // Still pending: it goes out once a reconnect mounts.
+        h.latest().open()
+        h.latest().message(replace("native_x"))
+        assertEquals(listOf("/native/b"), h.latest().navPaths())
+    }
+
+    @Test
+    fun sendsNothingForANavigateIssuedAfterTheClientWasClosed() {
+        val h = connected()
+        h.client.close()
+        h.latest().close(1000)
+        h.client.navigate("/native/b")
+        h.sched.advance(60_000)
+        assertEquals(1, h.sockets.size)
+        assertEquals(emptyList<String>(), h.latest().navPaths())
+    }
+
+    // --- R8: newer wins; only a bare navigate is a navigation ---
+
+    @Test
+    fun runsNoNavigationAReplyToAnOlderNavigateCarries() {
+        val h = connected()
+        h.client.navigate("/native/b")
+        h.client.navigate("/native/c")
+        val sock = h.latest()
+        val b = sock.navs()[0][2].jsonPrimitive.content.toInt()
+        sock.message(reply(b, fullNav("/native/b")))
+        sock.message(reply(b + 1, """[[10,"/native/login",{}]]"""))
+        // The stale full navigate did not replace the socket; the newer reply's
+        // redirect went out on it.
+        assertEquals(1, h.sockets.size)
+        assertEquals(listOf("/native/b", "/native/c", "/native/login"), sock.navPaths())
+    }
+
+    @Test
+    fun connectsFreshToThePageOfANavigateTheServerAnsweredWithAFullNavigate() {
+        val h = connected()
+        h.client.navigate("/native/b")
+        val sock = h.latest()
+        sock.message(reply(sock.lastNavRef(), fullNav("/native/b")))
+        assertEquals(2, h.sockets.size)
+        assertEquals(1000, sock.closedWith)
+        assertEquals("/native/b", path(h.latest().url))
+        // The old socket's close is detached: nothing is sent again.
+        sock.close(4500)
+        h.latest().open()
+        h.latest().message(replace("native_b"))
+        assertEquals(emptyList<String>(), h.latest().navs())
+    }
+
+    @Test
+    fun movesTheReconnectWhenTheReplyCarriesANavigationItSkips() {
+        for (effect in listOf(
+            """[20,{},[10,"/native/c",{}]]""",
+            """[20,{},[[10,"/native/c",{}]]]""",
+            """[24,"/native/c",{}]""",
+        )) {
+            val h = connected()
+            h.client.navigate("/native/b")
+            h.latest().message(replace("native_b", ref = h.latest().lastNavRef(), effects = "[$effect]"))
+            assertEquals("native_b", h.client.root.value!!.viewId)
+            assertEquals(listOf("/native/b"), h.latest().navPaths())
+            assertEquals("/native/b", path(h.redial().url))
+        }
+    }
+
+    // --- R11: fresh connections answering no-person navigates are bounded ---
+
+    @Test
+    fun boundsTheFreshConnectionsAnsweringNavigatesIssuedWithNoPersonActing() {
+        val h = connected()
+        h.fillNavLoads()
+        val n = h.sockets.size
+        h.bounceOnce("/native/a")
+        assertEquals(n, h.sockets.size)
+        h.sched.advance(29_999)
+        assertEquals(n, h.sockets.size)
+        h.sched.advance(1)
+        assertEquals(n + 1, h.sockets.size)
+        h.latest().open()
+        h.latest().message(replace("native_x"))
+        // Still slow: the next comes right after.
+        h.bounceOnce("/native/b")
+        assertEquals(n + 1, h.sockets.size)
+    }
+
+    @Test
+    fun neverBoundsAFullNavigateAnsweringANavigateTheUserIssued() {
+        val h = connected()
+        repeat(20) {
+            val n = h.sockets.size
+            h.client.noteUserInput() // a person's touch
+            h.client.navigate("/native/b")
+            val sock = h.latest()
+            sock.message(reply(sock.lastNavRef(), fullNav("/native/b")))
+            assertEquals(n + 1, h.sockets.size)
+            h.latest().open()
+            h.latest().message(replace("native_x"))
+        }
+    }
+
+    @Test
+    fun aTapIsAPersonsTouchItsNavigateIsNeverBounded() {
+        val h = connected()
+        h.fillNavLoads()
+        val button = Node("Button", "B-0").apply {
+            props["on_tap"] = Json.parseToJsonElement("""[10,"/native/b",{}]""")
+        }
+        h.client.tap(button)
+        val sock = h.latest()
+        val n = h.sockets.size
+        sock.message(reply(sock.lastNavRef(), fullNav("/native/b")))
+        assertEquals(n + 1, h.sockets.size)
+    }
+
+    @Test
+    fun aBareAppNavigateIsNoPersonTheLoopStaysBounded() {
+        val h = connected()
+        h.fillNavLoads()
+        val n = h.sockets.size
+        h.client.navigate("/native/b") // the app's own, not a person's
+        val sock = h.latest()
+        sock.message(reply(sock.lastNavRef(), fullNav("/native/b")))
+        assertEquals(n, h.sockets.size)
+    }
+
+    @Test
+    fun aMountClearsTheInputAViewNavigatingOnItsOwnIsBoundedAgain() {
+        val h = connected()
+        h.fillNavLoads()
+        h.client.noteUserInput()
+        h.latest().message(replace("native_x")) // a new view, no input since
+        val n = h.sockets.size
+        h.bounceOnce("/native/b")
+        assertEquals(n, h.sockets.size)
+    }
+
+    @Test
+    fun aPersonsNavigateDuringADelayedFreshConnectionConnectsToTheirPage() {
+        val h = connected()
+        h.fillNavLoads()
+        val n = h.sockets.size
+        h.bounceOnce("/native/b")
+        assertEquals(n, h.sockets.size)
+        h.client.noteUserInput()
+        h.client.navigate("/native/c")
+        // At once, straight to their page: not the loop's.
+        assertEquals(n + 1, h.sockets.size)
+        assertEquals("/native/c", path(h.latest().url))
+        h.latest().open()
+        h.latest().message(replace("native_c"))
+        assertEquals(emptyList<String>(), h.latest().navs())
+        // The delayed one is gone.
+        h.sched.advance(29_000)
+        assertEquals(n + 1, h.sockets.size)
+    }
+
+    @Test
+    fun anAppNavigateDuringADelayedFreshConnectionWaitsItOut() {
+        val h = connected()
+        h.fillNavLoads()
+        val n = h.sockets.size
+        h.bounceOnce("/native/b")
+        h.client.navigate("/native/c") // the app's own, no person
+        assertEquals(n, h.sockets.size)
+        h.sched.advance(30_000)
+        assertEquals(n + 1, h.sockets.size)
+        assertEquals("/native/b", path(h.latest().url))
+    }
+
+    @Test
+    fun closeCancelsADelayedFreshConnection() {
+        val h = connected()
+        h.fillNavLoads()
+        val n = h.sockets.size
+        h.bounceOnce("/native/b")
+        h.client.close()
+        h.sched.advance(60_000)
+        assertEquals(n, h.sockets.size)
+    }
+}
