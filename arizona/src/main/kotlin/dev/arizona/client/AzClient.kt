@@ -259,6 +259,11 @@ class AzClient(baseUrl: String, path: String) {
         ws = dialer(
             wsUrl,
             object : WebSocketListener() {
+                // This socket's close was handled: OkHttp may report one close
+                // twice (onClosing, then onClosed once our echo is written, or
+                // onFailure if writing it fails). Touched on main only.
+                private var closeHandled = false
+
                 // Every callback runs on main, where it is dropped unless it
                 // belongs to the current socket: a socket `reload` retired still
                 // reports its frames and its close.
@@ -274,11 +279,33 @@ class AzClient(baseUrl: String, path: String) {
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     // A failure is an abrupt drop (no close code): treat as non-1000.
-                    scheduleReconnect(webSocket, 1006)
+                    onClose(webSocket, 1006)
+                }
+
+                // A close the server starts reaches only here: OkHttp calls
+                // onClosed only once our own close frame is written, so without
+                // the echo the socket would sit half-closed until the heartbeat
+                // dropped it as 1006, losing the server's code. Echo 1000, not
+                // [code]: a received 1005 (no code) is not one a frame may carry.
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                    onClose(webSocket, code)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    scheduleReconnect(webSocket, code)
+                    onClose(webSocket, code)
+                }
+
+                // Flip to DISCONNECTED and, unless we closed on purpose
+                // (`closing`) or it was a normal close (1000), reopen with backoff.
+                // On main, so reconnectAttempt is touched from one thread only.
+                private fun onClose(webSocket: WebSocket, code: Int) {
+                    scheduler.post {
+                        if (webSocket === ws && !closeHandled) {
+                            closeHandled = true
+                            handleClose(code)
+                        }
+                    }
                 }
             },
         )
@@ -392,14 +419,9 @@ class AzClient(baseUrl: String, path: String) {
             add(buildJsonArray { cache.announce().forEach { add(it) } })
         }.toString()
 
-    // Flip to DISCONNECTED and, unless we closed on purpose (`closing`) or it was
-    // a normal close (1000), reopen with backoff -- re-mounting via _az_reconnect=1.
-    // All on the main thread, so reconnectAttempt is touched from one thread only.
-    // Mirrors the JS reference client's onclose.
-    private fun scheduleReconnect(webSocket: WebSocket, code: Int) {
-        scheduler.post { if (webSocket === ws) handleClose(code) }
-    }
-
+    // The current socket closed: reopen with backoff, re-mounting via
+    // _az_reconnect=1, unless the close ends the session. Mirrors the JS reference
+    // client's onclose.
     private fun handleClose(code: Int) {
         stopHeartbeat() // the old socket is dead; the new one restarts it
         status.value = ConnStatus.DISCONNECTED

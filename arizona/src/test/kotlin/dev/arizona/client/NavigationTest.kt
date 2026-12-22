@@ -94,8 +94,14 @@ class NavigationTest {
 
         fun message(text: String) = listener.onMessage(this, text)
 
-        /** The server closes with [code]. */
-        fun close(code: Int) = listener.onClosed(this, code, "")
+        /**
+         * The server closes with [code], the way OkHttp reports it: onClosing, and
+         * onClosed only once the client has sent its own close frame.
+         */
+        fun close(code: Int) {
+            listener.onClosing(this, code, "")
+            if (closedWith != null) listener.onClosed(this, code, "")
+        }
 
         /** An attempt that fails without opening (or an abrupt drop). */
         fun fail() = listener.onFailure(this, java.io.IOException("refused"), null)
@@ -443,6 +449,74 @@ class NavigationTest {
         h.sched.advance(60_000)
         assertEquals(1, h.sockets.size)
         assertEquals(emptyList<String>(), h.latest().navPaths())
+    }
+
+    // --- a close the server starts is handled once, with its own code ---
+
+    @Test
+    fun aDeliberateEndTheServerStartsIsEchoedAndEndsTheSession() {
+        val h = connected()
+        val sock = h.latest()
+        sock.close(1000)
+        assertEquals(1000, sock.closedWith)
+        assertEquals(ConnStatus.DISCONNECTED, h.client.status.value)
+        h.sched.advance(60_000)
+        assertEquals(1, h.sockets.size)
+    }
+
+    @Test
+    fun aCloseTheServerStartsWithNoCodeIsEchoedWith1000AndReconnects() {
+        val h = connected()
+        val sock = h.latest()
+        sock.close(1005)
+        assertEquals(1000, sock.closedWith)
+        h.sched.advance(1_200)
+        assertEquals(2, h.sockets.size)
+    }
+
+    /** Backed off to the cap (three failed attempts), then a socket that opens and mounts. */
+    private fun backedOff(): Harness {
+        val h = connected()
+        h.latest().fail()
+        h.failNextAttempt() // 1 s
+        h.failNextAttempt() // 2 s
+        h.sched.advance(15_000) // 5 s
+        h.latest().open()
+        h.latest().message(replace("native_x"))
+        return h
+    }
+
+    @Test
+    fun aCrashTheServerStartsRightAfterTheMountKeepsBackingOff() {
+        for (code in listOf(4500, 4501)) {
+            val h = backedOff()
+            val n = h.sockets.size
+            h.latest().close(code)
+            h.sched.advance(7_999)
+            assertEquals(n, h.sockets.size)
+            h.sched.advance(4_002)
+            assertEquals(n + 1, h.sockets.size)
+        }
+    }
+
+    @Test
+    fun aCrashTheServerStartsLongAfterTheMountResetsTheBackoff() {
+        val h = backedOff()
+        val n = h.sockets.size
+        h.sched.advance(10_000)
+        h.latest().close(4500)
+        h.sched.advance(1_200)
+        assertEquals(n + 1, h.sockets.size)
+    }
+
+    @Test
+    fun aCloseOkHttpReportsTwiceIsHandledOnce() {
+        val h = connected()
+        val sock = h.latest()
+        sock.close(4500) // onClosing, then onClosed after the echo
+        sock.fail() // and a failure after it
+        h.sched.advance(15_000)
+        assertEquals(2, h.sockets.size)
     }
 
     // --- R8: newer wins; only a bare navigate is a navigation ---
