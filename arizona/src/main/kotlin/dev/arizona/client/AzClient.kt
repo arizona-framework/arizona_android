@@ -911,8 +911,15 @@ class AzClient(baseUrl: String, path: String) {
     // values) don't collide. Mirrors the browser scoping az to getElementById.
     // Null when unknown -- the caller warns and skips the op.
     private fun resolve(target: String): Node? =
-        views[target.substringBefore(':')]?.get(target.substringAfter(':'))
+        splitTarget(target).let { (viewId, az) -> views[viewId]?.get(az) }
 }
+
+/**
+ * The view id and the az of a "ViewId:az" target. Split at the last `:`: a view id is
+ * the app's and may hold one, an az of the JSON target never does.
+ */
+internal fun splitTarget(target: String): Pair<String, String> =
+    target.substringBeforeLast(':') to target.substringAfterLast(':')
 
 // A command value holds one command (`[0, "inc"]`) or a list of them
 // (`[[0, "inc"], [10, "/n"]]`), told apart by the first element exactly as the

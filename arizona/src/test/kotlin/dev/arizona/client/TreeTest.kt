@@ -57,4 +57,11 @@ class TreeTest {
         assertEquals(root, views["json_nested"]?.get("P-0"))
         assertEquals(child, views["child_a"]?.get("C-0"))
     }
+
+    // Split at the first `:`, an op of the view `balance:F-0` changed the view `balance`.
+    @Test
+    fun targetOfAViewIdHoldingAColon() {
+        assertEquals("json_ticker" to "F-0t0", splitTarget("json_ticker:F-0t0"))
+        assertEquals("balance:F-0" to "C-1", splitTarget("balance:F-0:C-1"))
+    }
 }
