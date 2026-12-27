@@ -89,6 +89,10 @@ make e2e         # gradle :sample:connectedCheck (tunnels adb reverse itself)
 
 CI that wires the server + emulator together lives in `.github/workflows/ci.yml`.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
 [Apache License 2.0](LICENSE.md).
