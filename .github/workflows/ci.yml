@@ -66,6 +66,7 @@ jobs:
         run: echo "ref=$(cat .arizona-version)" >> "$GITHUB_OUTPUT"
 
       - name: Checkout arizona
+        id: checkout-arizona
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: arizona-framework/arizona
@@ -106,15 +107,20 @@ jobs:
         working-directory: _arizona
         run: npm ci
 
-      # A cold full compile plus vite build otherwise races the server-start
-      # poll budget below on slow runners.
+      # Keyed by arizona's commit: its lock file does not name the server adapters,
+      # which follow their `main`, and rebar3 never refetches one it finds in
+      # `_build`, so an older cache would run an old adapter with this arizona.
       - name: Cache rebar3 _build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: _arizona/_build
-          key: android-rebar3-${{ runner.os }}-${{ hashFiles('_arizona/rebar.lock') }}
-          restore-keys: |
-            android-rebar3-${{ runner.os }}-
+          key: android-rebar3-${{ runner.os }}-${{ steps.checkout-arizona.outputs.commit }}
+
+      # On its own: a cold compile, rebar3's plugins included, can take longer than the
+      # server is given to start.
+      - name: Compile arizona's e2e server
+        working-directory: _arizona
+        run: rebar3 as test compile
 
       - name: Start arizona's e2e server (port 4040; the emulator reaches it via adb reverse)
         run: |
