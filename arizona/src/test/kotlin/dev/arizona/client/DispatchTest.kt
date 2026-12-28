@@ -95,6 +95,26 @@ class DispatchTest {
     // The slot's only element child (the content the diff installed).
     private fun content(client: AzClient) = node(node(client.root.value!!, 0), 0)
 
+    // A view id is the app's and may hold a `:`, even one that ends like a target.
+    // Split anywhere but at the last `:`, its ops find no view and are dropped.
+    @Test
+    fun patchesAViewWhoseIdHoldsAColon() {
+        for (id in listOf("json_x", "user:42", "json_x:R-0", "json_x:R-0t0", "a::")) {
+            val client = newClient()
+            client.handleText(
+                frame("""[8,"$id",{"f":"R","s":$rootStatics,"d":["$id",""]}]"""),
+            )
+            client.handleText(
+                frame(
+                    """[0,"$id:R-0t0",""" +
+                        """{"f":"T","s":["{\"type\":\"Text\",\"az\":\"T-0\",\"children\":[\"a\"]}"],""" +
+                        """"d":[]}]""",
+                ),
+            )
+            assertEquals(id, "Text", content(client).type)
+        }
+    }
+
     // The three-frame repro: OP_REPLACE, an OP_TEXT that installs a subtree, then
     // an op addressed INSIDE that subtree. The registry used to be built only at
     // OP_REPLACE, so every az the second frame introduced was invisible and the
