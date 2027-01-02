@@ -37,7 +37,7 @@ jobs:
       # Java + Gradle come straight from .tool-versions (mise's native format,
       # including the exact Gradle release). No Gradle wrapper is committed.
       - name: Set up Java + Gradle from .tool-versions
-        uses: jdx/mise-action@08ae2a091c038e1e05ec6f5115dc5c69d5a2a6b8 # v5.1.2
+        uses: jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f # v5.9.1
         with:
           install_args: java gradle
           cache: true
@@ -74,7 +74,7 @@ jobs:
           path: _arizona
 
       - name: Set up Java + Gradle from .tool-versions
-        uses: jdx/mise-action@08ae2a091c038e1e05ec6f5115dc5c69d5a2a6b8 # v5.1.2
+        uses: jdx/mise-action@bc30249b41c81d3b2b854c6d75811b645312ae9f # v5.9.1
         with:
           install_args: java gradle
           cache: true
@@ -97,7 +97,7 @@ jobs:
           version-file: _arizona/.tool-versions
 
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: _arizona/.tool-versions
           cache: "npm"
@@ -143,7 +143,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       - name: Run emulator e2e
-        uses: reactivecircus/android-emulator-runner@e89f39f1abbbd05b1113a29cf4db69e7540cae5a # v2.37.0
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 35
           arch: x86_64
